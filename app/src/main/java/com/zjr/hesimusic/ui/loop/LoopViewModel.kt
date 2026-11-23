@@ -18,6 +18,8 @@ import com.zjr.hesimusic.loop.analysis.WaveformPeaks
 import com.zjr.hesimusic.loop.LoopWindow
 import com.zjr.hesimusic.loop.audio.LoopPcmEngine
 import com.zjr.hesimusic.loop.audio.source.LoopSourceMode
+import com.zjr.hesimusic.loop.audio.source.PcmFileFormatProbe
+import com.zjr.hesimusic.loop.audio.source.PcmTrackFormat
 import com.zjr.hesimusic.ui.loop.state.AnalysisPhase
 import com.zjr.hesimusic.ui.loop.state.DragState
 import com.zjr.hesimusic.ui.loop.state.LoopHandle
@@ -140,6 +142,18 @@ class LoopViewModel @Inject constructor(
 
     /** 一次性提示(Toast);UI 消费后调 [clearNotice]。 */
     val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    private val _prefillLimitReason = MutableStateFlow<String?>(null)
+
+    /**
+     * 非 null = FULL+A>0 的整窗预填被引擎环缓冲上限挡住(原因 wire:
+     * too-long / ring-too-large)。UI 必须明确提示"只能单次回绕",不能静默降级。
+     */
+    val prefillLimitReason: StateFlow<String?> = _prefillLimitReason.asStateFlow()
+
+    /** 当前歌曲的探测格式(采样率/声道);整窗预填字节数判定用,按歌曲缓存。 */
+    private var probedFormatSongId: Long? = null
+    private var probedFormat: PcmTrackFormat? = null
 
     /** 分析管理器状态(兼容旧 UI;新 UI 读 pageState 的 Analyzing)。 */
     val analysisState: StateFlow<AnalysisState> = analysisManager.state
@@ -372,7 +386,11 @@ class LoopViewModel @Inject constructor(
 
         override fun startPrefill(window: LoopWindow) {
             val ready = _pageState.value as? LoopPageState.Ready
-            if (ready?.sourceMode == true) return
+            if (ready?.sourceMode == true) {
+                // SOURCE 不需要 M3′ 预填;顺手清掉上一条"超限只能单次回绕"提示。
+                _prefillLimitReason.value = null
+                return
+            }
             startPrefillInternal(window)
         }
 
@@ -381,6 +399,8 @@ class LoopViewModel @Inject constructor(
         }
 
         override fun applyWindow(window: LoopWindow) {
+            // 窗口/模式变了:上一轮的超限提示立即失效,由新的 StartPrefill 重新判定。
+            _prefillLimitReason.value = null
             val ready = _pageState.value as? LoopPageState.Ready ?: return
             // SOURCE 正常路径:换数据源窗口(新 cache key);
             // 自由试听(00023):只同步窗口记录,PreviewPlayer.updateWindow 内部 defer,不换源、不 seek。
@@ -747,16 +767,46 @@ class LoopViewModel @Inject constructor(
         // 预填延迟到 Play 之后再做。否则 seed 恒 PENDING,而 Play 又等 seed → 自锁。
         if (LoopPagePrefillPolicy.shouldDeferStart(previewPlayer.hasPlayer)) {
             deferredPrefillWindow = window
-            Log.d(TAG, "ring prefill deferred until playback prepares sink window=" + window)
+            Log.d(
+                TAG,
+                "ring prefill deferred until playback prepares sink window=" +
+                    (window.lengthUs / 1_000_000L) + "s prefixOnly=pending" +
+                    " reason=player-not-prepared",
+            )
             return
         }
         deferredPrefillWindow = null
 
-        // 269s 这类长窗口只解 [A, A+12s);<=30s 保持整窗。seederWindow 只影响
-        // “解多少”,seed 仍写进完整 A/B 窗口的 ring(两者起点都是 A,帧号对齐)。
-        val seederWindow = LoopPagePrefillPolicy.prefillWindow(window)
-        val prefixOnly = seederWindow != window
+        // issue 00032:预填范围由 LoopPagePrefillPolicy 决定(纯函数,可单测)。
+        // - FULL+A>0:整窗预填(有前奏时间可等),ring 在 B 前完整 → REPLAYING 可无限 A↔B;
+        // - 其余模式/超限窗口:12s 前缀,先保证首声;超限会明确标记给 UI。
+        // seederWindow 只影响“解多少”,seed 仍写进完整 A/B 窗口的 ring(起点都是 A,帧号对齐)。
+        // 只有「长窗口 + FULL+A>0」才需要探测格式做整窗字节判定;其余模式在 policy 里
+        // 走前缀分支,不必为主线程增加一次 MediaExtractor 探测。
+        val needsFormat = current.mode == LoopPageMode.FULL &&
+            current.aMs > 0L &&
+            window.lengthUs / 1_000L > LoopPagePrefillPolicy.LONG_WINDOW_MS
+        val format = if (needsFormat) probedFormatFor(song) else null
+        val plan = LoopPagePrefillPolicy.plan(
+            window = window,
+            mode = current.mode,
+            sampleRate = format?.sampleRate ?: current.sampleRate,
+            channels = format?.channels ?: 0,
+        )
+        val seederWindow = plan.window
+        val prefixOnly = plan.prefixOnly
         val totalMs = (seederWindow.lengthUs / 1000L).coerceAtLeast(0L)
+        _prefillLimitReason.value = plan.reason.wire.takeIf { plan.reason.isFullPreludeLimit }
+        Log.i(
+            TAG,
+            "ring prefill plan window=" + (window.lengthUs / 1_000_000L) + "s" +
+                " prefixOnly=" + prefixOnly +
+                " reason=" + plan.reason.wire +
+                " mode=" + current.mode + " A=" + current.aMs + " B=" + current.bMs +
+                " sr=" + (format?.sampleRate ?: current.sampleRate) +
+                " ch=" + (format?.channels ?: -1) +
+                " seederMs=" + totalMs,
+        )
 
         prefillJob?.cancel()
         val token = Any()
@@ -824,6 +874,7 @@ class LoopViewModel @Inject constructor(
                         " chunks=" + result.chunks +
                         " frames=" + result.appendedFrames +
                         " prefixOnly=" + prefixOnly +
+                        " reason=" + plan.reason.wire +
                         " targetMs=" + totalMs +
                         " covered=" + previewPlayer.ringCoveredFrames +
                         " stop=" + result.stopReason + " window=" + window,
@@ -897,6 +948,26 @@ class LoopViewModel @Inject constructor(
         prefillJob = null
         prefillToken = null
         deferredPrefillWindow = null
+        _prefillLimitReason.value = null
+    }
+
+    /**
+     * 预填字节判定需要的文件格式(采样率/声道)。探测失败返回 null → 政策保守退回前缀。
+     *
+     * 只探测容器头(不解码),按歌曲缓存一次;与 PreviewPlayer 构造 SOURCE 时用的是同一个
+     * [PcmFileFormatProbe],两边帧/字节口径一致。
+     */
+    private fun probedFormatFor(song: Song): PcmTrackFormat? {
+        if (probedFormatSongId == song.id) return probedFormat
+        val format = try {
+            PcmFileFormatProbe.probe(song.filePath)
+        } catch (t: Throwable) {
+            Log.w(TAG, "prefill format probe failed: " + t.message)
+            null
+        }
+        probedFormatSongId = song.id
+        probedFormat = format
+        return format
     }
 
     // ------------------------------------------------------------------ 预览

@@ -530,6 +530,8 @@ private fun ResultContent(
     val isReplaying by viewModel.isReplaying.collectAsState()
     // issue 00033:已发出播放/seek 意图、播放器还没报告新位置 —— 指针冻结在旧位置并显示"准备中"。
     val preparing by viewModel.preparing.collectAsState()
+    // issue 00032:整窗预填被引擎上限挡住 —— 必须明确提示"只能单次回绕",不能静默降级。
+    val prefillLimitReason by viewModel.prefillLimitReason.collectAsState()
 
     val aMs = state.aMs
     val bMs = state.bMs
@@ -728,6 +730,14 @@ private fun ResultContent(
         if (loopTooLong) {
             Text(
                 "循环段超过 300 秒,引擎会降级为整曲播放(不会环回)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (prefillLimitReason != null && !loopTooLong) {
+            // issue 00032:整窗预填超限(时长或 ring 字节)—— 明确告诉用户循环不会一直持续。
+            Text(
+                "完整循环的整窗预填超出引擎环缓冲上限:只能单次回绕,不会持续 A↔B;建议缩短循环段",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
