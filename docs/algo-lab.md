@@ -39,9 +39,16 @@ adb install -r app/build/outputs/apk/algolab/debug/app-algolab-debug.apk
   只想做实验时用 `:app:assembleAlgolabDebug`。
 - algolab 的 `applicationIdSuffix = ".algolab"`、`versionNameSuffix = "-algolab"`,
   应用名 `海瑟音乐 AlgoLab`,所以可以和正式包同时安装,数据库/文件目录互不影响。
-- 启动器只有一个(AlgoLab);正式包 `MainActivity` 在 algolab 清单里被**整体移除**
-  (源码仍在 main 源集,但本包不可启动)。Lab 自带曲库扫描(复用
-  `ScanRepository`/`FileScanner`,写入 algolab 自己的数据库),不依赖 MainActivity。
+- 桌面图标只有一个,且就是**原版 MainActivity**(algolab 清单不再移除它);
+  `AlgoLabActivity` 不再声明 LAUNCHER,只由「设置 → 算法实验室(AlgoLab)」拉起。
+- 曲库在启动时**自动导入**,不需要扫描目录或手动选路径:
+  1. 优先读同设备已有的原版导出(见 §1.2);
+  2. 找不到/读不了 → 静默退回 MediaStore 枚举音频(首次只请求一次 `READ_MEDIA_AUDIO`);
+  3. 失败不影响启动,保留现有曲库。
+- 导入是幂等的:同一份导出按“(路径,大小,修改时间)”指纹跳过;合并口径是
+  **`(filePath, startPosition)`**,所以 CUE 分轨与原版一致,重复导入不会产生重复行。
+- Lab 页面里的「扫描曲库」仍然保留,作为实验页自己的手动兜底(复用
+  `ScanRepository`/FileScanner),正常流程不需要。
 - 原生库、引擎参数与生产共用同一份 `hesimusic_jni`;Lab 参数**经 JNI 直传**,
   不读环境变量(Android app 内 `setenv` 不可靠)。
 
@@ -62,6 +69,34 @@ adb install -r app/build/outputs/apk/algolab/debug/app-algolab-debug.apk
 
 > 真正的 app 构建、安装与真机实测请在统一构建时进行(见 §7 的填法)。
 
+### 1.2 曲库自动导入(issue 00031)
+
+启动时 algolab 按以下优先级找**已有的原版导出**(不要求用户选择路径):
+
+| 优先级 | 路径 | 说明 |
+|---|---|---|
+| 1 | `/sdcard/Download/hessi-import/<时间戳>/legacy-export.json` | `tools/export-legacy-data.ps1` 的产物偏好;取最新子目录 |
+| 2 | `…/hessi-import/<时间戳>/adb_export.json` | 原版 `content call … --method export` 的原样文件 |
+| 3 | `/sdcard/Download/hessi-import/legacy-export.json` 等扁平位置 | 兼容手动放置 |
+| 4 | `/sdcard/Download/{legacy-export,adb_export}.json` | 兼容直接丢在 Download |
+| 5 | `/sdcard/Android/data/com.zjr.hesimusic/files/adb_export.json` | 已授予「所有文件访问」时可见 |
+| 6 | `/sdcard/Android/data/com.zjr.hesimusic.algolab/files/import/legacy-export.json` | algolab 自己的外部目录,adb 可直接推 |
+| 7 | `/data/data/com.zjr.hesimusic.algolab/files/import/legacy-export.json` | run-as 兜底 |
+
+发现文件后:
+
+1. 指纹(`绝对路径|字节数|mtime`)与上次导入一致且曲库非空 → **跳过**(启动无感);
+2. 否则解析 `songs / songLoops / playlists / playlistEntries / favorites / hiddenSongs`,
+   用 `(filePath, startPosition)` 匹配已有行:命中 → 更新(保留主键),未命中 → 插入
+   (尽量保留原 id;冲突时分配新 id 并把循环/歌单条目一起改写);
+3. 整个合并在一个 Room 事务里完成;进度对话框显示「已读取 N 首 / 正在写入曲库」,
+   完成后 Toast 报告总数(含 CUE 分轨数)。
+
+**读取 `Download/hessi-import` 需要「所有文件访问」**。没有该权限且曲库为空时,
+algolab 会走 MediaStore 兜底:首次启动弹一次 `READ_MEDIA_AUDIO` 授权,然后按媒体库
+元数据导入;若同时已授予「所有文件访问」,还会对歌曲所在目录做 `.cue` 覆盖,
+把整轨音频换成与原版一致的分轨行。
+
 ---
 
 ## 2. 界面与参数
@@ -70,13 +105,15 @@ adb install -r app/build/outputs/apk/algolab/debug/app-algolab-debug.apk
 
 ### 2.1 选歌
 
-- **从曲库选择**:读 algolab 自己的 Room 曲库(独立包名 = 独立数据库,不会自动继承
-  正式版曲库)。首次使用点「扫描曲库」,在 Lab 的扫描对话框里授予「所有文件访问」,
-  填扫描目录(默认 `/storage/emulated/0/Music`,可改),开始扫描;扫描结果只写入
-  algolab 自己的 songs 表。
+- **从曲库选择**:读 algolab 自己的 Room 曲库。曲库在启动时已按 §1.2 自动导入,
+  正常情况下打开 Lab 就能看到与原版一致的歌曲;不需要先扫描。
+- **扫描曲库(兜底)**:只有自动导入不可用/想强制重扫时才用。点「扫描曲库」→
+  授予「所有文件访问」→ 填目录(默认 `/storage/emulated/0/Music`)→ 扫描。
+  注意扫描会整库替换 algolab 的 songs 表(原版语义)。
 - **输入路径**:任意音频文件绝对路径。同样需要「所有文件访问」
   (MANAGE_EXTERNAL_STORAGE),否则解码会失败;扫描对话框里有「去授权 / 重新检查权限」。
-- CUE 分轨不参与实验(列表已过滤 `isCue`),因为实验直接解码整个文件。
+- CUE 分轨不参与实验(列表已过滤 `isCue`),因为实验直接解码整个文件;
+  但原版界面里 CUE 分轨会照常列出/播放。
 
 ### 2.2 参数
 

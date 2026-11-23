@@ -38,6 +38,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.zjr.hesimusic.data.model.Song
 import com.zjr.hesimusic.demo.DemoEntryHooks
+import com.zjr.hesimusic.lab.AlgoLabEntry
 import com.zjr.hesimusic.loop.LoopIntent
 import com.zjr.hesimusic.ui.about.AboutScreen
 import com.zjr.hesimusic.ui.common.UiNavigationHooks
@@ -411,6 +412,13 @@ class MainActivity : ComponentActivity() {
         val totalDuration = System.currentTimeMillis() - activityStartTime
         appLogger.timing(TAG, "Total MainActivity onCreate", totalDuration)
         appLogger.info(TAG, "MainActivity initialized successfully")
+
+        // algolab 独有的启动钩子(自动导入原版曲库 / 必要的音频权限)。prod/demo/v2 上
+        // AlgoLabEntry 从未被 install,回调为 null,这里不做任何事,行为与改动前一致。
+        // 必须在 onCreate 返回前调用:algolab 侧会在此注册权限 launcher(ActivityResult
+        // 要求 onCreate 未返回时注册)。
+        runCatching { AlgoLabEntry.onHostCreated?.invoke(this) }
+            .onFailure { Log.w(TAG, "algolab bootstrap failed", it) }
     }
 
     /**

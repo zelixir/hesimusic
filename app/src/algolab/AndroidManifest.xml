@@ -1,31 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-      algolab flavor(任务 B,issue 00030):独立的循环算法实验 app。
-      - applicationId 追加 .algolab(见 app/build.gradle.kts),可与正式包并存;
-      - 只把 LabActivity 作为启动器;
-      - 正式包的 MainActivity **整体移除**(只保留 Lab 一个入口,不把正式界面带进来)。
-        Lab 自己用 ScanRepository/FileScanner 扫描曲库(见 AlgoLabViewModel),不依赖
-        MainActivity;因此这里可以安全 remove。
-      - Lab 类只存在于 app/src/algolab,prod/demo/v2 不编译、不包含任何入口。
+      algolab flavor(issue 00031):原版界面 + 算法实验室入口。
+      - 默认页恢复为原版 MainActivity(由 main 清单声明为唯一 LAUNCHER);
+      - AlgoLabActivity 不再是桌面图标,只由应用内设置页「算法实验室(AlgoLab)」拉起;
+      - AlgolabBootstrapProvider 在进程启动早期接上共享钩子(自动导入曲库/点歌进结果页);
+      - READ_MEDIA_AUDIO 仅用于找不到原版 JSON 导出时的 MediaStore 兜底(一次授权)。
+      - 所有类只在 app/src/algolab 编译,prod/demo/v2 不包含本清单。
     -->
-    <application>
-        <activity
-            android:name=".MainActivity"
-            tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
 
+    <application>
         <activity
             android:name=".lab.AlgoLabActivity"
             android:exported="true"
             android:label="海瑟音乐 AlgoLab"
-            android:theme="@style/Theme.Hesimusic">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:theme="@style/Theme.Hesimusic" />
+
+        <provider
+            android:name=".lab.AlgolabBootstrapProvider"
+            android:authorities="${applicationId}.algolab-bootstrap"
+            android:enabled="true"
+            android:exported="false" />
     </application>
 
 </manifest>
