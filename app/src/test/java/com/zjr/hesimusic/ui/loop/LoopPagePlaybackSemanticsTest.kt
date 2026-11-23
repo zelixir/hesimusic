@@ -287,6 +287,58 @@ class LoopPagePlaybackSemanticsTest {
     }
 
     @Test
+    fun `page play button intent turns off immediately after preemption`() {
+        // 结果页图标口径(ResultContent.playingIntent)= Playing || AwaitingPrefill。
+        // 主播放抢占后它必须立刻变 false(显示"播放"而不是"暂停"),不能等用户再点一下。
+        val playing = ready(playback = PlaybackState.Playing)
+        val (paused, _) = LoopPageReducer.reduce(playing, LoopPageEvent.OutputPreempted)
+        val ready = paused as LoopPageState.Ready
+        val playingIntent = ready.playback is PlaybackState.Playing ||
+            ready.playback is PlaybackState.AwaitingPrefill
+        assertFalse("抢占后按钮必须显示「播放」", playingIntent)
+
+        // 迟到的位置 tick / 首块事件不得把它弹回"在播"。
+        val (ticked, tickEffects) = LoopPageReducer.reduce(ready, LoopPageEvent.Tick(12_345L))
+        assertTrue(tickEffects.isEmpty())
+        assertEquals(PlaybackState.Paused, (ticked as LoopPageState.Ready).playback)
+        val (afterReady, readyEffects) = LoopPageReducer.reduce(ticked, LoopPageEvent.PrefillReady)
+        assertTrue("暂停态的首块事件不得补 Play", readyEffects.none { it is LoopPageEffect.Play })
+        assertEquals(PlaybackState.Paused, (afterReady as LoopPageState.Ready).playback)
+    }
+
+    @Test
+    fun `output preempted while awaiting prefill also lands on paused`() {
+        // 真机时序:主播放抢音频焦点时预览可能已先被焦点暂停(playWhenReady=false),
+        // 但页面状态仍停在 AwaitingPrefill(播放意图) —— 也必须立刻显示 Paused。
+        val awaiting = ready(
+            mode = LoopPageMode.SEAM,
+            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 55_000L),
+            positionMs = 41_000L,
+            prefill = PrefillState.InProgress(0.4f),
+            sourceEngineEnabled = false,
+        )
+        val (next, produced) = LoopPageReducer.reduce(awaiting, LoopPageEvent.OutputPreempted)
+        val ready = next as LoopPageState.Ready
+        assertEquals(PlaybackState.Paused, ready.playback)
+        assertEquals(PrefillState.NotStarted, ready.prefill)
+        assertEquals(listOf(LoopPageEffect.CancelPrefill), produced)
+        assertEquals("指针仍停在最后报告的位置", 41_000L, ready.positionMs)
+    }
+
+    @Test
+    fun `repeated output preempted events keep the page paused`() {
+        // StateFlow 代号可能重复驱动同一个事件:第一次 Playing→Paused,之后必须恒等 no-op,
+        // 不能来回弹成 Playing/AwaitingPrefill。
+        val playing = ready(playback = PlaybackState.Playing)
+        val (paused, _) = LoopPageReducer.reduce(playing, LoopPageEvent.OutputPreempted)
+        assertSame(
+            "已经 Paused 后重复收到抢占事件必须恒等",
+            paused,
+            LoopPageReducer.reduce(paused, LoopPageEvent.OutputPreempted).first,
+        )
+    }
+
+    @Test
     fun `output preempted while already paused is a no-op`() {
         val paused = ready(playback = PlaybackState.Paused)
         val (next, produced) = LoopPageReducer.reduce(paused, LoopPageEvent.OutputPreempted)

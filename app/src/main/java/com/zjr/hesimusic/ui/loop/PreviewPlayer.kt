@@ -247,15 +247,25 @@ class PreviewPlayer @Inject constructor(
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
-    private val _outputPreempted = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    /**
+     * 页面主动 pause 时置位:紧随其后的 onIsPlayingChanged(false) 不能被当成"外部抢占"。
+     *
+     * 否则 M3′ 切候选"先 Pause 再准备新环"会被页面同步成 Paused,预填完成后不再补 Play。
+     */
+    @Volatile
+    private var suppressExternalPauseEvent: Boolean = false
+
+    private val _outputPreempted = MutableStateFlow(0L)
 
     /**
-     * 预览因为**另一路开始出声**(主播放起播)被强制暂停的事件。
+     * 预览被**外部原因**暂停的代号(主播放抢占/音频焦点丢失/系统暂停),每发生一次 +1。
      *
-     * 页面必须据此把 playback 同步为 Paused —— 否则会出现"界面显示在播、实际没声"的
-     * 半死态(issue 00034 明确禁止)。播放器已经暂停,页面只需同步状态。
+     * 用 StateFlow 而不是 SharedFlow:页面可能晚一帧才收集,或者抢占发生在"播放器已经
+     * 被音频焦点暂停之后";只要代号 > 0,页面就必须把 playback 同步成 Paused,不能
+     * 停在"按钮显示暂停、实际没声"的半死态(issue 00034)。页面只把代号当"需要同步"的
+     * 信号,具体状态迁移仍由 reducer 的 [LoopPageEvent.OutputPreempted] 决定。
      */
-    val outputPreempted: SharedFlow<Unit> = _outputPreempted.asSharedFlow()
+    val outputPreempted: StateFlow<Long> = _outputPreempted.asStateFlow()
 
     private val _buffering = MutableStateFlow(false)
 
@@ -768,6 +778,9 @@ class PreviewPlayer @Inject constructor(
 
     /** 暂停(保留位置与已捕获的 ring;resume 走 [play] 从展示位置起播)。 */
     fun pause() {
+        // 页面主动暂停 = 明确的用户/状态机意图,不是"外部抢占";别让页面收到 OutputPreempted
+        // (否则 M3′ 切候选的"先 Pause 再预填"会被改成 Paused,预填完成后不再 Play)。
+        suppressExternalPauseEvent = player?.playWhenReady == true || player?.isPlaying == true
         LoopSourcePauseGate.pause()
         player?.pause()
         _isPlaying.value = false
@@ -783,6 +796,9 @@ class PreviewPlayer @Inject constructor(
      * **必须在 p.play() 之前**:主播放会先被暂停,再让预览开始写 AudioTrack。
      */
     private fun claimAudioOutput(reason: String) {
+        // 自上一次页面主动 pause 以来若 listener 回调没到(被 release/换引擎吞掉),
+        // 这里兜底清掉抑制位,避免把之后真正的"外部暂停"误判成页面自己的暂停。
+        suppressExternalPauseEvent = false
         val previous = AudioOutputGate.claimPreview(this)
         if (previous != null && previous != AudioOutputGate.Owner.PREVIEW) {
             Log.i(
@@ -800,16 +816,34 @@ class PreviewPlayer @Inject constructor(
      * [LoopSourcePauseGate] —— 抢占方正在出声,关闸门会把它一起静音。
      */
     private fun pauseForOutputExclusivity() {
-        val p = player ?: return
-        if (!p.playWhenReady && !p.isPlaying) return
-        Log.i(TAG, "audio exclusivity: preempted by another audible source -> pause preview")
-        try {
-            p.pause()
-        } catch (t: Throwable) {
-            Log.w(TAG, "preempt pause failed", t)
+        val p = player
+        // 关键:**即使播放器此刻已经是暂停态也要通知页面**。真机时序:主播放抢到音频焦点
+        // 时,预览的 ExoPlayer 可能先因焦点丢失自己 pause(playWhenReady=false),随后
+        // gate 的抢占回调才到 —— 旧实现看到"已经在暂停"就直接 return,页面于是永远
+        // 停留在"按钮显示暂停、实际没声"的半死态(issue 00034)。
+        if (p != null && (p.playWhenReady || p.isPlaying)) {
+            Log.i(TAG, "audio exclusivity: preempted by another audible source -> pause preview")
+            // 这一次 pause 由抢占触发、下面统一 noteOutputPreempted 一次;
+            // 让 listener 别再重复记成"外部暂停"。
+            suppressExternalPauseEvent = true
+            try {
+                p.pause()
+            } catch (t: Throwable) {
+                Log.w(TAG, "preempt pause failed", t)
+            }
+            _isPlaying.value = false
         }
-        _isPlaying.value = false
-        _outputPreempted.tryEmit(Unit)
+        noteOutputPreempted("another source claimed the output")
+    }
+
+    /**
+     * 记录一次"外部暂停"并唤醒页面同步(issue 00034)。
+     *
+     * @param reason 只用于日志(抢占/音频焦点丢失/系统暂停),不参与状态判断。
+     */
+    private fun noteOutputPreempted(reason: String) {
+        Log.i(TAG, "output preempted: " + reason)
+        _outputPreempted.value = _outputPreempted.value + 1L
     }
 
     /**
@@ -1738,6 +1772,15 @@ class PreviewPlayer @Inject constructor(
                 claimAudioOutput("is-playing")
             } else {
                 val p = player
+                val suppressed = suppressExternalPauseEvent
+                suppressExternalPauseEvent = false
+                // 不是页面自己 pause、且播放器确实被停下了(不是 buffering 的瞬时 false):
+                // 说明是外部原因(音频焦点被主播放抢走/系统暂停/拔耳机),页面必须同步 Paused。
+                if (!suppressed && p != null && !p.playWhenReady &&
+                    p.playbackState != Player.STATE_ENDED
+                ) {
+                    noteOutputPreempted("player paused externally")
+                }
                 // 只有"确实不打算再出声"(暂停/播完)才释放;buffering/换源期间的瞬时
                 // isPlaying=false 不能释放,否则窗口期主播放可能插进来形成双路。
                 if (p == null || !p.playWhenReady || p.playbackState == Player.STATE_ENDED) {

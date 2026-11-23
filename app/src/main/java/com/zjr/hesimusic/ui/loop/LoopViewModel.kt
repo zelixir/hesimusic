@@ -513,10 +513,12 @@ class LoopViewModel @Inject constructor(
                 dispatch(LoopPageEvent.Tick(sample.positionMs))
             }
         }
-        // issue 00035/00034:主播放抢占了出声权(预览被强制暂停),页面必须同步 Paused,
-        // 不能停留在"显示在播、实际没声"的半死态。
+        // issue 00035/00034:主播放抢占/音频焦点丢失把预览停下来时,页面必须**立刻**
+        // 同步 Paused,不能停留在"按钮显示暂停、实际没声"的半死态。
+        // 用代号 StateFlow:即使事件发生在收集器启动前或页面在后台,也会在收到当前代号后补一次同步。
         viewModelScope.launch {
-            previewPlayer.outputPreempted.collect {
+            previewPlayer.outputPreempted.collect { epoch ->
+                if (epoch <= 0L) return@collect
                 clearPreparing()
                 dispatch(LoopPageEvent.OutputPreempted)
             }
