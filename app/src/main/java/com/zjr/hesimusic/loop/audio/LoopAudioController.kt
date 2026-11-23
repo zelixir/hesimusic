@@ -522,6 +522,16 @@ class LoopAudioController @Inject constructor() {
         synchronized(tapLock) {
             writeTapEventLocked("degrade", "targetRawUs" to targetRawUs)
         }
+        // 00032：回绕/覆盖耗尽时引擎会请求降级 seek。打一条 1 行现场，
+        // 真机取证直接 grep "LoopPerf degrade request" 就能看到 target + 环带覆盖/游标。
+        try {
+            Log.w(
+                "LoopPerf",
+                "degrade request targetUs=" + targetRawUs + " " + engine.debugStateString(),
+            )
+        } catch (_: Throwable) {
+            // JVM 单测的 android.util.Log 是 stub。
+        }
         var callback: ((Long) -> Unit)? = null
         synchronized(degradeLock) {
             callback = onDegradeRequested

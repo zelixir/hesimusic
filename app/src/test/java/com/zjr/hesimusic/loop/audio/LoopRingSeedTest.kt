@@ -186,11 +186,12 @@ class LoopRingSeedTest {
         val w = window(100, 200)
         engine.setWindow(w)
 
-        // 输入整体越过 B(2530)，ring 未完整 → 原有路径降级
+        // 输入整体越过 B(2530)，ring 未完整 → 00032：直通 + 请求一次降级 seek，绝不静默丢弃
         val plan = engine.onBuffer(2_530_000L, 10, PcmTestSupport.pcm16Buffer(2530, 10))
+        assertFalse("跨 B 且无前缀时不得整段丢弃", plan.discard)
         engine.onInputDrained(plan)
         assertEquals("无前缀时停在捕获", LoopPcmEngine.State.CAPTURING, engine.state)
-        assertEquals("未完整不得降级", 0L, engine.degradeCount)
+        assertEquals("跨 B 缺口只降级一次", 1L, engine.degradeCount)
 
         val result = engine.seedRing(w, seedBytes(100, 100), 1000, 1)
         assertEquals(LoopPcmEngine.SeedStatus.INSTALLED, result.status)

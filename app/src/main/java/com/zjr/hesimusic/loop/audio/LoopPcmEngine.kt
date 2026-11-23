@@ -872,6 +872,19 @@ class LoopPcmEngine {
         val entryRound = if (crossedB) entryRoundLocked(startFrameAbs, r) else 1L
 
         if (forwardFrames <= 0L) {
+            // 00032：跨 B 且**连续前缀覆盖为空**（典型：还在前奏就 seek 到 B 前，
+            // ring 只捕获了 [B-1s,B)，prefix=0）时，本轮无法进入重放。
+            // 旧实现把 PTS>=B 的源输入整段 discard（forwardLength=0）且不发降级：
+            // 播放器仍 READY/isPlaying、进度靠外推继续走，但音频永久静音。
+            // 这里改为：请求一次降级 seek 回本轮起点（重新捕获整环），同时本段**直通**
+            // 输出，保证源还在播时一定有声音；主机忽略降级也只是直通到尾奏，不再静音。
+            if (crossedB && !canStartReplayAt(0L, r)) {
+                if (degradeCallbackArmed) {
+                    degradeCount += 1L
+                    notifyDegradeLocked()
+                }
+                return passThroughPlan(srcPos, frameCount, srcRemaining)
+            }
             return BufferPlan(
                 forwardOffset = srcPos,
                 forwardLength = 0,

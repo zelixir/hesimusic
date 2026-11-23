@@ -585,10 +585,13 @@ class LoopPcmEngineTest {
         )
         assertEquals("ring 不完整时不得套用 PTS 相位", 0L, seekPlan.entryCursorFrames)
         assertEquals("ring 不完整时轮次保持 1", 1L, seekPlan.entryRound)
+        // 00032：跨 B 且前缀覆盖为空时禁止静默丢弃 —— 必须直通并请求一次降级 seek(A)。
+        assertFalse("跨 B 且无法重放时不得整段丢弃", seekPlan.discard)
+        assertEquals("应直通源输入", 10 * PcmTestSupport.BYTES_PER_FRAME, seekPlan.forwardLength)
 
         engine.onInputDrained(seekPlan)
-        assertEquals("ring 不完整且无前缀应停在捕获", LoopPcmEngine.State.CAPTURING, engine.state)
-        assertEquals("未完整不得计入降级", 0L, engine.degradeCount)
+        assertEquals("ring 不完整且无前缀仍停在捕获", LoopPcmEngine.State.CAPTURING, engine.state)
+        assertEquals("每次 flush 后的首个跨 B 缺口只降级一次", 1L, engine.degradeCount)
         assertFalse(engine.state == LoopPcmEngine.State.REPLAYING)
     }
 
