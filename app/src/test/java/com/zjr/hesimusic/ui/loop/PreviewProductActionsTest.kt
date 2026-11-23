@@ -275,7 +275,8 @@ class PreviewProductActionsTest {
             "applyWindow:17496-40272",
             host.calls.firstOrNull { it.startsWith("applyWindow:") },
         )
-        assertEquals("LOOP_ONLY 改 B 后从 A 前预卷继续试听", 17_196L, after.positionMs)
+        // issue 00033:改 B 后指针不先跳到 A−300ms 预卷,等播放器落地后的采样再更新。
+        assertEquals("改 B 后指针仍停在最后报告的位置", 40_272L, after.positionMs)
     }
 
     @Test

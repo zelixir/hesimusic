@@ -40,11 +40,13 @@ import com.zjr.hesimusic.loop.audio.source.PcmDecoderRangeProvider
 import com.zjr.hesimusic.loop.audio.source.PcmFileFormatProbe
 import com.zjr.hesimusic.loop.audio.source.RingBandSource
 import com.zjr.hesimusic.loop.audio.source.SourceRenderersFactory
+import com.zjr.hesimusic.service.AudioOutputGate
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -175,6 +177,20 @@ class PreviewPlayer @Inject constructor(
 
     private val handler = Handler(Looper.getMainLooper())
 
+    init {
+        // issue 00035:预览一旦出声就必须独占总音频。注册"被抢占"回调(主播放开始出声时
+        // 暂停自己);真正 release() 时注销。跨配置变更重建不注销 —— 播放器实例还活着。
+        AudioOutputGate.registerPreview(this) {
+            // 抢占通常发生在主线程(主播放起播/另一路预览起播):能同步停就同步停,
+            // 不给"两路同时写 AudioTrack"留窗口;非主线程才 post 回主线程。
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                pauseForOutputExclusivity()
+            } else {
+                handler.post { pauseForOutputExclusivity() }
+            }
+        }
+    }
+
     private var song: Song? = null
 
     /** 当前应用给 sink 的窗口;null = 直通(FREE 或非法窗口)。 */
@@ -199,8 +215,47 @@ class PreviewPlayer @Inject constructor(
     /** 展示口径位置(已按当前窗口折返,落在 [A, B) 或前奏内)。 */
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
+    /**
+     * 一次位置采样(issue 00033):位置 + 采样时"seek 已落地"的代号。
+     *
+     * 页面只接受**本次操作 seek 落地之后**的采样:播放器在 seek 落地前报出的旧位置
+     * 不能把播放头拽回去 —— 那正是"先跳到目标、几十 ms 后又退回原位"的来源。
+     */
+    data class PositionSample(
+        val positionMs: Long,
+        val appliedSeekEpoch: Long,
+        val atElapsedMs: Long,
+    )
+
+    /**
+     * seek 落地代号:每次真正调用 seekTo(且目标已生效)后 +1,单调递增。
+     *
+     * 请求本身不算:只有 [recordAppliedSeek] 或等价的落地路径会 +1,所以页面可以用
+     * "采样代号 >= 本次请求落地后的代号"来区分"旧位置的迟到采样"和"新位置的真采样"。
+     */
+    @Volatile
+    private var appliedSeekEpoch: Long = 0L
+
+    /** 当前 seek 落地代号(页面在发出 seek 前后各读一次,判断是否真的落地)。 */
+    val seekAppliedEpoch: Long get() = appliedSeekEpoch
+
+    private val _positionSample = MutableStateFlow(PositionSample(0L, 0L, 0L))
+
+    /** 位置 + 落地代号(与 [positionMs] 同源、同一时刻快照)。 */
+    val positionSample: StateFlow<PositionSample> = _positionSample.asStateFlow()
+
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+    private val _outputPreempted = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+
+    /**
+     * 预览因为**另一路开始出声**(主播放起播)被强制暂停的事件。
+     *
+     * 页面必须据此把 playback 同步为 Paused —— 否则会出现"界面显示在播、实际没声"的
+     * 半死态(issue 00034 明确禁止)。播放器已经暂停,页面只需同步状态。
+     */
+    val outputPreempted: SharedFlow<Unit> = _outputPreempted.asSharedFlow()
 
     private val _buffering = MutableStateFlow(false)
 
@@ -299,6 +354,8 @@ class PreviewPlayer @Inject constructor(
     fun play(mode: PreviewMode, startMs: Long, freeAudition: Boolean = false) {
         LoopSourcePauseGate.resume()
         val song = this.song ?: return
+        // issue 00035:预览开始出声 = 先暂停主播放(抢占出声权),再让本路写 AudioTrack。
+        claimAudioOutput("play")
         Log.d(
             TAG,
             "play mode=" + mode + " startMs=" + startMs + " freeAudition=" + freeAudition +
@@ -343,12 +400,14 @@ class PreviewPlayer @Inject constructor(
                 ) / 1000L
                 val wasEnded = p.playbackState == Player.STATE_ENDED
                 p.seekTo(startT)
+                recordAppliedSeek(startT)
                 if (wasEnded) {
                     Log.w(TAG, "play source from ENDED -> seek+prepare startT=" + startT + "Ms")
                     p.prepare()
                 } else if (p.playbackState == Player.STATE_IDLE) {
                     p.prepare()
                 }
+                claimAudioOutput("play-source")
                 p.play()
                 sourceActive = true
                 markSourceReadyFromState(p)
@@ -385,6 +444,7 @@ class PreviewPlayer @Inject constructor(
      * 只换 MediaItem;回到 [A,B) 时 [armLoopAt] 再把环带源装回去。
      */
     private fun playFreeAudition(song: Song, startMs: Long, play: Boolean) {
+        if (play) claimAudioOutput("free-audition")
         val duration = _durationMs.value.coerceAtLeast(0L)
         val target = if (duration > 0L) startMs.coerceIn(0L, duration) else startMs.coerceAtLeast(0L)
         Log.i(
@@ -446,6 +506,7 @@ class PreviewPlayer @Inject constructor(
      * 会把窗口外的目标折回 [A,B),正是本次要修掉的行为。
      */
     private fun armLoopAt(song: Song, targetMs: Long, play: Boolean) {
+        if (play) claimAudioOutput("arm-loop")
         val w = window
         val target = targetMs.coerceAtLeast(0L)
         Log.i(TAG, "arm loop target=" + target + " play=" + play + " window=" + w + " engine=" + engineKind)
@@ -557,6 +618,7 @@ class PreviewPlayer @Inject constructor(
     fun playFromCurrent(mode: PreviewMode, freeAudition: Boolean = false) {
         LoopSourcePauseGate.resume()
         val song = this.song ?: return
+        claimAudioOutput("play-from-current")
         if (freeAudition != _outsideLoop.value) {
             // 自由试听 ↔ 循环 的切换必须走完整路径(装/拆整曲源),不能"从当前位置续播"。
             val start = pendingSeekMs ?: _positionMs.value
@@ -595,6 +657,7 @@ class PreviewPlayer @Inject constructor(
                 val targetT = sourceStartMs(mode)
                 Log.w(TAG, "play from ENDED(source) -> seek+prepare mode=" + mode + " targetT=" + targetT + "Ms")
                 p.seekTo(targetT)
+                recordAppliedSeek(targetT)
                 p.prepare()
             } else if (p.playbackState == Player.STATE_IDLE) {
                 Log.w(TAG, "playFromCurrent from IDLE -> prepare()")
@@ -708,6 +771,45 @@ class PreviewPlayer @Inject constructor(
         LoopSourcePauseGate.pause()
         player?.pause()
         _isPlaying.value = false
+        // 预览不再出声:释放出声权,主播放后续起播不会被"过期的预览属主"挡住。
+        AudioOutputGate.releasePreview(this)
+    }
+
+    /**
+     * 抢占领地前先确保只有本路出声(issue 00035)。
+     *
+     * 调用点 = 所有"马上要出声"的入口([play]/[playFromCurrent]/[playFreeAudition]/
+     * [armLoopAt]/[resumeAfterHostRecreate] 的 play 分支,以及 isPlaying=true 的兜底监听)。
+     * **必须在 p.play() 之前**:主播放会先被暂停,再让预览开始写 AudioTrack。
+     */
+    private fun claimAudioOutput(reason: String) {
+        val previous = AudioOutputGate.claimPreview(this)
+        if (previous != null && previous != AudioOutputGate.Owner.PREVIEW) {
+            Log.i(
+                TAG,
+                "audio exclusivity: preview claims output previous=" + previous +
+                    " reason=" + reason,
+            )
+        }
+    }
+
+    /**
+     * 被另一路(主播放)抢占出声权:暂停自己并通知页面同步 Paused。
+     *
+     * 不能留下"页面显示在播、实际没声"的半死态(issue 00034);也**不能**动共享读闸门
+     * [LoopSourcePauseGate] —— 抢占方正在出声,关闸门会把它一起静音。
+     */
+    private fun pauseForOutputExclusivity() {
+        val p = player ?: return
+        if (!p.playWhenReady && !p.isPlaying) return
+        Log.i(TAG, "audio exclusivity: preempted by another audible source -> pause preview")
+        try {
+            p.pause()
+        } catch (t: Throwable) {
+            Log.w(TAG, "preempt pause failed", t)
+        }
+        _isPlaying.value = false
+        _outputPreempted.tryEmit(Unit)
     }
 
     /**
@@ -843,13 +945,17 @@ class PreviewPlayer @Inject constructor(
             }
             if (sourceWindow == newWindow && source != null) {
                 // 同窗口（例如只改显示）：只重新定位，不重建 source。
-                p.seekTo(sourceStartMs(this.mode))
+                val windowStartT = sourceStartMs(this.mode)
+                p.seekTo(windowStartT)
+                recordAppliedSeek(windowStartT)
                 if (wasPlaying) p.play() else p.pause()
                 updatePositionOnce()
                 return
             }
             if (prepareSource(song, newWindow)) {
-                p.seekTo(sourceStartMs(this.mode))
+                val windowStartT = sourceStartMs(this.mode)
+                p.seekTo(windowStartT)
+                recordAppliedSeek(windowStartT)
                 if (wasPlaying) p.play() else p.pause()
                 markSourceReadyFromState(p)
                 updatePositionOnce()
@@ -928,6 +1034,7 @@ class PreviewPlayer @Inject constructor(
             if (playing && !p.playWhenReady && p.playbackState != Player.STATE_ENDED) {
                 // 页面口径是"在播"但播放器被暂停(重建期间的 stray pause):恢复播放,不 seek。
                 if (engineKind == EngineKind.SOURCE) LoopSourcePauseGate.resume()
+                claimAudioOutput("host-recreate")
                 p.play()
             }
             updatePositionOnce()
@@ -946,6 +1053,7 @@ class PreviewPlayer @Inject constructor(
             // 暂停态:只记录待播位置,播放器仍按需在下次 play 时创建。
             pendingSeekMs = target
             _positionMs.value = target
+            publishPositionSample()
             _isPlaying.value = false
             Log.i(TAG, "host recreate -> keep paused pos=" + target + "ms (player lazily rebuilt)")
         }
@@ -955,6 +1063,8 @@ class PreviewPlayer @Inject constructor(
     /** 释放预览播放器与音频控制器(退出页面/确认保存时调用,幂等;仅真正离开时走)。 */
     override fun release() {
         PreviewProbe.detach(this)
+        AudioOutputGate.releasePreview(this)
+        AudioOutputGate.unregisterPreview(this)
         releasePlayerOnly()
         handler.removeCallbacks(ticker)
         controller.window = null
@@ -1090,6 +1200,7 @@ class PreviewPlayer @Inject constructor(
                     Log.w(TAG, "degrade recovery seek -> " + targetMs + "ms")
                     try {
                         player?.seekTo(targetMs)
+                        recordAppliedSeek(targetMs)
                     } catch (t: Throwable) {
                         Log.w(TAG, "degrade recovery seek failed", t)
                     }
@@ -1366,6 +1477,8 @@ class PreviewPlayer @Inject constructor(
     private fun recordAppliedSeek(playerTargetMs: Long) {
         lastSeekAppliedAtMs = SystemClock.elapsedRealtime()
         lastSeekPlayerTargetMs = playerTargetMs
+        // issue 00033:落地代号单调 +1。页面用"采样代号 >= 本次落地代号"过滤迟到的旧位置。
+        appliedSeekEpoch += 1L
         LoopPreviewDebugBridge.seekStages.noteApplied()
     }
 
@@ -1423,6 +1536,12 @@ class PreviewPlayer @Inject constructor(
             "lastSeekRequestAtMs" to lastSeekRequestAtMs,
             "lastSeekAppliedAtMs" to lastSeekAppliedAtMs,
             "lastSeekPlayerTargetMs" to lastSeekPlayerTargetMs,
+            // issue 00033:seek 落地代号(页面用它与位置采样对齐,过滤迟到旧位置)。
+            "seekAppliedEpoch" to appliedSeekEpoch,
+            "positionSampleEpoch" to _positionSample.value.appliedSeekEpoch,
+            "positionSampleAtMs" to _positionSample.value.atElapsedMs,
+            // issue 00035:进程级出声权属主(MAIN/PREVIEW/null),取证时与两路帧数对账。
+            "audioOutputOwner" to AudioOutputGate.owner?.name,
             "lastSeekApplyLatencyMs" to if (lastSeekAppliedAtMs > 0L) {
                 (lastSeekAppliedAtMs - lastSeekRequestAtMs).coerceAtLeast(0L)
             } else {
@@ -1497,6 +1616,12 @@ class PreviewPlayer @Inject constructor(
      *   已由 ClippingMediaSource 钳在 [0, clipLen],默认位置 0 = clip 起点)。
      */
     private fun updatePositionOnce() {
+        refreshPositionValues()
+        publishPositionSample()
+    }
+
+    /** 计算展示位置/播放状态(不发布采样);[updatePositionOnce] 在结束时统一发布。 */
+    private fun refreshPositionValues() {
         val p = player ?: return
         val w = window
         if (_outsideLoop.value) {
@@ -1530,6 +1655,20 @@ class PreviewPlayer @Inject constructor(
         _isPlaying.value = p.isPlaying
         _isReplaying.value = controller.isReplaying
         _ringReady.value = w != null && controller.isRingComplete
+    }
+
+    /**
+     * 发布一次位置采样(issue 00033):位置与"当时的 seek 落地代号"必须同一时刻成对。
+     *
+     * 页面用代号过滤"seek 前旧位置"的迟到采样;拆开两个 StateFlow 会在两次读之间被
+     * seek 打断,重新制造回跳。
+     */
+    private fun publishPositionSample() {
+        _positionSample.value = PositionSample(
+            positionMs = _positionMs.value,
+            appliedSeekEpoch = appliedSeekEpoch,
+            atElapsedMs = SystemClock.elapsedRealtime(),
+        )
     }
 
     private var tickCount = 0
@@ -1572,6 +1711,10 @@ class PreviewPlayer @Inject constructor(
             lastPlaybackState = playbackState
             _buffering.value = playbackState == Player.STATE_BUFFERING
             _isPlaying.value = player?.isPlaying == true
+            if (playbackState == Player.STATE_ENDED) {
+                // 播完 = 不再出声,释放出声权(页面可能显示暂停/停止)。
+                AudioOutputGate.releasePreview(this@PreviewPlayer)
+            }
             if (sourceActive && engineKind == EngineKind.SOURCE) {
                 Log.d(TAG, "source state=" + playbackState + " playing=" + (player?.isPlaying == true))
                 if (playbackState == Player.STATE_READY) {
@@ -1590,6 +1733,17 @@ class PreviewPlayer @Inject constructor(
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _isPlaying.value = isPlaying
+            if (isPlaying) {
+                // 兜底:任何路径真正开始出声都要占领地(正常情况下 play 入口已经先抢过)。
+                claimAudioOutput("is-playing")
+            } else {
+                val p = player
+                // 只有"确实不打算再出声"(暂停/播完)才释放;buffering/换源期间的瞬时
+                // isPlaying=false 不能释放,否则窗口期主播放可能插进来形成双路。
+                if (p == null || !p.playWhenReady || p.playbackState == Player.STATE_ENDED) {
+                    AudioOutputGate.releasePreview(this@PreviewPlayer)
+                }
+            }
             if (sourceActive && engineKind == EngineKind.SOURCE) {
                 Log.d(TAG, "source isPlaying=" + isPlaying)
             }

@@ -22,6 +22,7 @@ import com.zjr.hesimusic.data.preferences.PlaylistContext
 import com.zjr.hesimusic.data.repository.FavoriteRepository
 import com.zjr.hesimusic.data.repository.SongRepository
 import com.zjr.hesimusic.data.scanner.TagLibHelper
+import com.zjr.hesimusic.lab.AlgoLabEntry
 import com.zjr.hesimusic.loop.LoopIntent
 import com.zjr.hesimusic.loop.LoopRuntime
 import com.zjr.hesimusic.loop.LoopWindow
@@ -629,6 +630,11 @@ class MusicViewModel @Inject constructor(
     }
     
     fun playList(songs: List<Song>, startIndex: Int = 0, context: PlaylistContext? = null) {
+        // algolab 变体:点歌曲行直接进原版结果页(分析/候选/试听)。prod/demo/v2 未安装
+        // 该钩子,shouldInterceptSongTap 恒为 false,播放路径完全不变。
+        val tappedSong = songs.getOrNull(startIndex)
+        if (tappedSong != null && AlgoLabEntry.shouldInterceptSongTap(tappedSong)) return
+
         mediaController?.let { controller ->
             Log.d(TAG, "playList: ${songs.size} songs, startIndex=$startIndex, context=$context")
             val mediaItems = songs.map { it.toMediaItem() }

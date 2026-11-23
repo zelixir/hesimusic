@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.zjr.hesimusic.data.preferences.AppThemePalette
 import com.zjr.hesimusic.data.preferences.AppThemeMode
+import com.zjr.hesimusic.lab.AlgoLabEntry
 import com.zjr.hesimusic.R
 import com.zjr.hesimusic.ui.library.LibraryViewModel
 import com.zjr.hesimusic.ui.theme.paletteSeedColor
@@ -168,6 +169,21 @@ fun SettingsScreen(
                     Switch(
                         checked = showMediaNotification,
                         onCheckedChange = { settingsViewModel.updateShowMediaNotification(it) }
+                    )
+                }
+
+                // 算法实验室入口:只有 algolab 变体安装 AlgoLabEntry;prod/demo/v2 上
+                // isLabEntryAvailable == false,不渲染任何东西(设置页与原来逐像素一致)。
+                // 放在页面靠上位置:设置页不可滚动,追加在末尾时会被系统导航栏裁掉。
+                if (AlgoLabEntry.isLabEntryAvailable) {
+                    Text(
+                        text = "算法实验室(AlgoLab)",
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { AlgoLabEntry.openLab(context) }
+                            .padding(top = 16.dp)
                     )
                 }
 
@@ -350,6 +366,7 @@ fun SettingsScreen(
                         .clickable { showHiddenManager = true }
                         .padding(top = 16.dp)
                 )
+
             }
         } else {
             Column(modifier = Modifier.padding(innerPadding)) {

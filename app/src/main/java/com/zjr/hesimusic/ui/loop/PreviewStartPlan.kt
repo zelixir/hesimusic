@@ -2,6 +2,7 @@ package com.zjr.hesimusic.ui.loop
 
 import com.zjr.hesimusic.loop.LoopWindow
 import com.zjr.hesimusic.loop.audio.source.LoopSourceProjection
+import com.zjr.hesimusic.ui.loop.state.LoopPageSourcePolicy
 
 /**
  * 试听四模式的**起播/回绕语义**（纯函数，可 JVM 单测）。
@@ -34,9 +35,12 @@ object PreviewStartPlan {
 
     /**
      * 该模式在该窗口下是否有「0..A 的前奏」需要表达：只有 FULL 需要；A=0 时前奏为空。
+     *
+     * issue 00032:判定与页面 reducer **共用** [LoopPageSourcePolicy](唯一纯函数),
+     * 不再各写一套 —— 页面 sourceMode 与播放层实际路线必须同源。
      */
     fun hasPrelude(mode: PreviewMode, window: LoopWindow?): Boolean =
-        mode == PreviewMode.FULL && (window?.loopStartUs ?: 0L) > 0L
+        LoopPageSourcePolicy.hasPrelude(mode.toPageMode(), aMsOf(window), bMsOf(window))
 
     /**
      * 展示口径的起播位置（ms）：FULL/FREE 恒为 0（前奏/整曲从 0 起），
@@ -54,11 +58,20 @@ object PreviewStartPlan {
      * 而 SOURCE 的 T=0 恒等于 A，表达不了 → 必须走 M3′。
      */
     fun sourceExpressible(mode: PreviewMode, window: LoopWindow?): Boolean =
-        mode != PreviewMode.FREE && !hasPrelude(mode, window)
+        LoopPageSourcePolicy.sourceExpressible(mode.toPageMode(), aMsOf(window), bMsOf(window))
 
     /** 实际是否走 SOURCE 数据源（= 引擎开关开 + 有窗口 + 模式可表达）。 */
     fun usesSource(mode: PreviewMode, window: LoopWindow?, sourceModeEnabled: Boolean): Boolean =
-        sourceModeEnabled && window != null && sourceExpressible(mode, window)
+        LoopPageSourcePolicy.usesSource(
+            mode = mode.toPageMode(),
+            aMs = aMsOf(window),
+            bMs = bMsOf(window),
+            engineEnabled = sourceModeEnabled,
+        )
+
+    private fun aMsOf(window: LoopWindow?): Long = window?.loopStartUs?.div(1_000L) ?: 0L
+
+    private fun bMsOf(window: LoopWindow?): Long = window?.loopEndUs?.div(1_000L) ?: 0L
 
     /**
      * SOURCE 时间轴上该模式的起播落点 T（ms）。T=0 对应 A。

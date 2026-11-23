@@ -528,6 +528,8 @@ private fun ResultContent(
 ) {
     val buffering by viewModel.buffering.collectAsState()
     val isReplaying by viewModel.isReplaying.collectAsState()
+    // issue 00033:已发出播放/seek 意图、播放器还没报告新位置 —— 指针冻结在旧位置并显示"准备中"。
+    val preparing by viewModel.preparing.collectAsState()
 
     val aMs = state.aMs
     val bMs = state.bMs
@@ -666,6 +668,11 @@ private fun ResultContent(
         }
         // 状态反馈
         when {
+            preparing -> Text(
+                "准备中…",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             buffering && !playingIntent -> Text(
                 "准备试听音轨…",
                 style = MaterialTheme.typography.bodySmall,

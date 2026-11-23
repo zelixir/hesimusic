@@ -137,6 +137,16 @@ sealed interface LoopPageState {
          *   播到区间里突然开始环回会打断试听。
          */
         val auditionOutside: Boolean = false,
+        /**
+         * 全局引擎开关快照(SOURCE 数据源是否可用)。
+         *
+         * 与 [sourceMode] 的区别:**这是能力开关,[sourceMode] 是当前模式/窗口的实际结果**。
+         * 例如引擎开(SOURCE 可用)但「完整循环」且 A>0 时,SOURCE 时间轴 T=0 恒等于 A,
+         * 表达不了 0..A 前奏 → 实际必须走 M3′,所以 sourceMode=false。
+         * 旧实现把全局开关直接当 sourceMode,导致页面不启动 M3′ 预填、卡"首块加载中"
+         * 并且在 B 点后静音(issue 00032)。
+         */
+        val sourceEngineEnabled: Boolean = sourceMode,
     ) : LoopPageState
 
     /** 分析失败 / 入口守卫失败（未找到歌曲、CUE 分轨等）。 */
@@ -209,6 +219,13 @@ sealed interface LoopPageEvent {
 
     /** 播放器位置 tick（展示口径）。 */
     data class Tick(val positionMs: Long) : LoopPageEvent
+
+    /**
+     * 预览被**另一路开始出声**（主播放起播）抢占,播放器已被强制暂停。
+     *
+     * issue 00034:页面必须同步为 Paused,不能留下"界面显示在播、实际没声"的半死态。
+     */
+    data object OutputPreempted : LoopPageEvent
 
     data object PrefillStarted : LoopPageEvent
     data class PrefillProgress(
@@ -389,6 +406,15 @@ object LoopPageReducer {
         } else {
             0L to duration
         }
+        // issue 00032:event.sourceMode 是**引擎开关**,不是"本页实际走 SOURCE"。
+        // 完整循环且 A>0 时 SOURCE 表达不了前奏,必须按 M3′ 处理并启动预填。
+        val engineEnabled = event.sourceMode
+        val sourceMode = LoopPageSourcePolicy.usesSource(
+            mode = LoopPageMode.FULL,
+            aMs = aMs,
+            bMs = bMs,
+            engineEnabled = engineEnabled,
+        )
         val ready = LoopPageState.Ready(
             songId = event.songId,
             durationMs = duration,
@@ -406,12 +432,15 @@ object LoopPageReducer {
             playback = PlaybackState.Stopped,
             positionMs = 0L,
             drag = DragState.Idle,
-            sourceMode = event.sourceMode,
+            sourceMode = sourceMode,
+            sourceEngineEnabled = engineEnabled,
         )
         // 场景 #86:重新分析完成后窗口可能变了。必须把新窗口应用到预览播放器,
         // 否则下一次 play 会沿用旧 A/B(页面显示新候选、耳朵却听旧区间)。
         val effects = mutableListOf<LoopPageEffect>(LoopPageEffect.ApplyWindow(ready.window()))
-        if (chosen != null && !event.sourceMode) {
+        if (chosen != null && !ready.sourceMode) {
+            // FULL+A>0/引擎关闭:M3′ 必须真的预填;否则 ring 前缀为空,越过 B 无法环回
+            // → 静音但进度条照走(issue 00032)。
             effects += LoopPageEffect.StartPrefill(ready.window())
         }
         return ready to effects
@@ -460,6 +489,8 @@ object LoopPageReducer {
 
         is LoopPageEvent.Seek -> seek(state, event.positionMs)
 
+        LoopPageEvent.OutputPreempted -> outputPreempted(state)
+
         else -> noEffects(state)
     }
 
@@ -470,56 +501,63 @@ object LoopPageReducer {
         val candidate = state.candidates.getOrNull(index) ?: return noEffects(state)
         val (aMs, bMs) = candidateWindowMs(candidate, state.sampleRate, state.durationMs)
         val startMs = modeStartMs(state.mode, aMs, bMs)
+        val sourceMode = LoopPageSourcePolicy.usesSource(
+            mode = state.mode,
+            aMs = aMs,
+            bMs = bMs,
+            engineEnabled = state.sourceEngineEnabled,
+        )
 
-        if (state.sourceMode && state.mode != LoopPageMode.FREE) {
-            // SOURCE：候选点击 = 新窗口（新 cache key）+ 立即 seek/play；没有预填等待。
-            val next = state.copy(
-                selectedCandidate = index,
-                aMs = aMs,
-                bMs = bMs,
-                positionMs = startMs,
-                drag = DragState.Idle,
-                prefill = PrefillState.FirstBlockLoading,
-                playback = PlaybackState.Playing,
-                // 选候选是明确的循环试听意图:从自由试听回到循环。
-                auditionOutside = false,
-            )
-            return next to listOf(
-                LoopPageEffect.ApplyWindow(next.window()),
-                LoopPageEffect.SeekTo(startMs),
-                LoopPageEffect.Play(state.mode, startMs),
-            )
-        }
+        // issue 00034:切候选**只换预览目标,不改播放状态**。
+        // - Playing(播放意图)→ 换窗口后继续(SOURCE 走首块事件;M3′ 等新 ring,完成必补 Play);
+        // - AwaitingPrefill(已在等 M3′ ring)→ 把等待点挪到新候选起点(仍是播放意图);
+        // - Paused / Stopped → **保持暂停/停止**,只把窗口与播放器位置换到新候选起点,绝不自动起播。
+        val wantsSound = state.playback is PlaybackState.Playing ||
+            state.playback is PlaybackState.AwaitingPrefill
+        val playback = when {
+            !sourceMode && state.playback is PlaybackState.Playing ->
+                PlaybackState.AwaitingPrefill(state.mode, startMs)
 
-        // 候选点击本身就是“试听”动作:
-        // - 正在播放 / 已在等预填 → AwaitingPrefill(00009:等新 ring,完成必补 Play);
-        // - Stopped / Paused(含首次进入)→ 立即起播,先把 sink 配置起来,避免
-        //   “等预填 seed 需要 sink,而 sink 又等 Play”的死锁。
-        val auditionImmediately = state.playback !is PlaybackState.Playing &&
-            state.playback !is PlaybackState.AwaitingPrefill
-        val playback = if (auditionImmediately) {
-            PlaybackState.Playing
-        } else {
-            PlaybackState.AwaitingPrefill(state.mode, startMs)
+            state.playback is PlaybackState.AwaitingPrefill ->
+                PlaybackState.AwaitingPrefill(state.mode, startMs)
+
+            else -> state.playback
         }
         val next = state.copy(
             selectedCandidate = index,
             aMs = aMs,
             bMs = bMs,
-            positionMs = startMs,
+            // 指针不再先跳到目标:位置只由播放器报告的新采样更新(issue 00033)。
             drag = DragState.Idle,
-            prefill = PrefillState.InProgress(0f),
+            sourceMode = sourceMode,
+            prefill = when {
+                state.mode == LoopPageMode.FREE -> PrefillState.NotStarted
+                sourceMode -> if (wantsSound) PrefillState.FirstBlockLoading else PrefillState.NotStarted
+                wantsSound -> PrefillState.InProgress(0f)
+                // 暂停/停止:M3′ 的 ring 只对新窗口有效;起播时由 Play 重新捕获,
+                // 这里不假装"正在准备"(否则会留下永远清不掉的准备提示)。
+                else -> PrefillState.NotStarted
+            },
             playback = playback,
             // 选候选是明确的循环试听意图:从自由试听回到循环。
             auditionOutside = false,
         )
-        val effects = mutableListOf<LoopPageEffect>(
-            LoopPageEffect.CancelPrefill,
-            LoopPageEffect.StartPrefill(next.window()),
-            LoopPageEffect.SeekTo(startMs),
-        )
-        if (auditionImmediately) {
-            effects += LoopPageEffect.Play(state.mode, startMs)
+        val effects = mutableListOf<LoopPageEffect>()
+        if (sourceMode || state.mode == LoopPageMode.FREE) {
+            // SOURCE:新窗口 = 新 cache key,立即 seek;播放意图时直接续播(首块事件只清提示)。
+            // FREE:没有循环窗口,FREE 的播放器窗口恒为 null,不能给它写预填窗口。
+            effects += LoopPageEffect.ApplyWindow(next.window())
+            effects += LoopPageEffect.SeekTo(startMs)
+            if (wantsSound) effects += LoopPageEffect.Play(state.mode, startMs)
+        } else {
+            // M3′:新窗口使旧 ring 失效,必须先真正预填;Play 由预填完成补发(00009)。
+            // 播放中切候选时**先暂停**再准备:若让播放器继续跑旧内容又提前 seek 到新起点,
+            // 预填完成后的 Play(start) 会把同一小段再播一遍(issue 00035 的"同一段播两次")。
+            // 页面 playback 仍是 Playing/AwaitingPrefill(播放意图),不是 Paused。
+            if (wantsSound) effects += LoopPageEffect.Pause
+            effects += LoopPageEffect.CancelPrefill
+            effects += LoopPageEffect.StartPrefill(next.window())
+            effects += LoopPageEffect.SeekTo(startMs)
         }
         return next to effects
     }
@@ -575,59 +613,61 @@ object LoopPageReducer {
     private fun commitWindow(
         state: LoopPageState.Ready,
     ): Pair<LoopPageState, List<LoopPageEffect>> {
+        val sourceMode = LoopPageSourcePolicy.usesSource(
+            mode = state.mode,
+            aMs = state.aMs,
+            bMs = state.bMs,
+            engineEnabled = state.sourceEngineEnabled,
+        )
         if (state.auditionOutside) {
             // 自由试听中松手改 A/B:只落窗口(拖拽事件已更新 aMs/bMs),不 seek、不重装源 ——
             // 否则播放头会从"区外试听位置"被拽回 A,等于把用户刚拖到的位置夹掉。
             // ApplyWindow 仅同步窗口记录(播放器在自由试听里 defer 它,不换源),
             // 保证"返回区间"的判定用的是**新的** A/B。
-            val next = state.copy(drag = DragState.Idle)
+            val next = state.copy(drag = DragState.Idle, sourceMode = sourceMode)
             return next to listOf(LoopPageEffect.ApplyWindow(next.window()))
         }
         val startMs = modeStartMs(state.mode, state.aMs, state.bMs)
-        val active = state.playback is PlaybackState.Playing ||
+        val wantsSound = state.playback is PlaybackState.Playing ||
             state.playback is PlaybackState.AwaitingPrefill
 
-        if (state.sourceMode) {
-            // SOURCE：A/B 变化只换数据源窗口（新 cache key），不重建 player、不等预填。
-            val next = state.copy(
-                positionMs = startMs,
-                drag = DragState.Idle,
-                prefill = if (active && state.mode != LoopPageMode.FREE) {
-                    PrefillState.FirstBlockLoading
-                } else if (active) {
-                    state.prefill
-                } else {
-                    PrefillState.NotStarted
-                },
-                playback = if (active) PlaybackState.Playing else state.playback,
-            )
-            val effects = mutableListOf<LoopPageEffect>(
-                LoopPageEffect.ApplyWindow(next.window()),
-                LoopPageEffect.SeekTo(startMs),
-            )
-            if (active) effects += LoopPageEffect.Play(state.mode, startMs)
-            return next to effects
-        }
+        // 指针不先跳:位置只由播放器报告的新采样更新(issue 00033)。
         val next = state.copy(
-            positionMs = startMs,
             drag = DragState.Idle,
-            // 播放中/等待预填:立即开始新预填;暂停/停止:先标记未开始,
-            // 由 StartPrefill 真正启动(未 prepare 时 VM 会推迟,避免无尽提示)。
-            prefill = if (active) PrefillState.InProgress(0f) else PrefillState.NotStarted,
-            // 00009:新窗口会让旧 ring 失效。播放中/已在等预填 → 继续等新预填,
+            sourceMode = sourceMode,
+            // 播放中/等待预填:开始新预填;暂停/停止:不假装准备,起播时再捕获。
+            prefill = when {
+                state.mode == LoopPageMode.FREE -> PrefillState.NotStarted
+                sourceMode -> if (wantsSound) PrefillState.FirstBlockLoading else PrefillState.NotStarted
+                wantsSound -> PrefillState.InProgress(0f)
+                else -> PrefillState.NotStarted
+            },
+            // 00009:新窗口会让旧 ring 失效。M3′ 播放中/已在等预填 → 继续等新预填,
             // 预填完成后补发 Play;暂停/停止态保持原状(只应用窗口,不擅自起播)。
-            playback = when (state.playback) {
-                PlaybackState.Playing, is PlaybackState.AwaitingPrefill ->
+            playback = when {
+                !sourceMode && state.playback is PlaybackState.Playing ->
+                    PlaybackState.AwaitingPrefill(state.mode, startMs)
+
+                state.playback is PlaybackState.AwaitingPrefill ->
                     PlaybackState.AwaitingPrefill(state.mode, startMs)
 
                 else -> state.playback
             },
         )
-        return next to listOf(
-            LoopPageEffect.CancelPrefill,
-            LoopPageEffect.StartPrefill(next.window()),
-            LoopPageEffect.SeekTo(startMs),
-        )
+        val effects = mutableListOf<LoopPageEffect>()
+        if (sourceMode || state.mode == LoopPageMode.FREE) {
+            effects += LoopPageEffect.ApplyWindow(next.window())
+            effects += LoopPageEffect.SeekTo(startMs)
+            if (wantsSound) effects += LoopPageEffect.Play(state.mode, startMs)
+        } else {
+            // 同 selectCandidate:播放中改窗口先暂停,等新 ring 就绪后一次性 Play,
+            // 避免"旧位置播一段 → seek 到新起点 → 预填完成又 seek 回来"的重复片段。
+            if (wantsSound) effects += LoopPageEffect.Pause
+            effects += LoopPageEffect.CancelPrefill
+            effects += LoopPageEffect.StartPrefill(next.window())
+            effects += LoopPageEffect.SeekTo(startMs)
+        }
+        return next to effects
     }
 
     private fun switchMode(
@@ -641,24 +681,40 @@ object LoopPageReducer {
         // 同模式也统一产出 SeekTo + Play;由 effect runner 保证同批 SeekTo 后
         // Play 不再二次 raw seek(只 seekToDisplayMs 一次并继续播放,不 release)。
         val startMs = modeStartMs(mode, state.aMs, state.bMs)
+        // issue 00032:引擎开着不代表本模式走 SOURCE —— FULL+A>0 表达不了前奏,必须 M3′。
+        val sourceMode = LoopPageSourcePolicy.usesSource(
+            mode = mode,
+            aMs = state.aMs,
+            bMs = state.bMs,
+            engineEnabled = state.sourceEngineEnabled,
+        )
         val next = state.copy(
             mode = mode,
             playback = PlaybackState.Playing,
-            positionMs = startMs,
+            // 指针不再先跳到模式起点:准备期间显示"准备中",位置等播放器新采样(issue 00033)。
             // 点模式 = 明确的循环试听意图:从自由试听回到循环(自由模式本身也不再需要该标记)。
             auditionOutside = false,
-            prefill = if (state.sourceMode && mode != LoopPageMode.FREE) {
-                PrefillState.FirstBlockLoading
-            } else if (state.sourceMode && mode == LoopPageMode.FREE) {
-                PrefillState.NotStarted
-            } else {
-                state.prefill
+            sourceMode = sourceMode,
+            prefill = when {
+                mode == LoopPageMode.FREE -> PrefillState.NotStarted
+                sourceMode -> PrefillState.FirstBlockLoading
+                // M3′:新模式可能换窗口/换引擎,旧 ring 不可信,等 StartPrefill 的进度。
+                else -> PrefillState.InProgress(0f)
             },
         )
-        return next to listOf(
-            LoopPageEffect.SeekTo(startMs),
-            LoopPageEffect.Play(mode, startMs),
-        )
+        val effects = mutableListOf<LoopPageEffect>()
+        if (!sourceMode && mode != LoopPageMode.FREE) {
+            // 旧 ring 属于别的模式/窗口,先取消再按新窗口预填;否则 FULL+A>0 冷启动时
+            // ring 前缀为空,越过 B 无法环回 = 静音但进度照走(issue 00032)。
+            effects += LoopPageEffect.CancelPrefill
+        }
+        effects += LoopPageEffect.SeekTo(startMs)
+        effects += LoopPageEffect.Play(mode, startMs)
+        if (!sourceMode && mode != LoopPageMode.FREE) {
+            // Play 先把 sink/播放器准备好,紧接着启动预填(VM 在未 prepare 时会推迟到 Play 之后)。
+            effects += LoopPageEffect.StartPrefill(next.window())
+        }
+        return next to effects
     }
 
     private fun togglePlay(
@@ -666,15 +722,33 @@ object LoopPageReducer {
     ): Pair<LoopPageState, List<LoopPageEffect>> = when (state.playback) {
         PlaybackState.Playing -> state.copy(playback = PlaybackState.Paused) to listOf(LoopPageEffect.Pause)
         is PlaybackState.AwaitingPrefill -> state.copy(playback = PlaybackState.Paused) to listOf(LoopPageEffect.Pause)
-        PlaybackState.Paused, PlaybackState.Stopped ->
-            state.copy(
+        PlaybackState.Paused, PlaybackState.Stopped -> {
+            val sourceMode = LoopPageSourcePolicy.usesSource(
+                mode = state.mode,
+                aMs = state.aMs,
+                bMs = state.bMs,
+                engineEnabled = state.sourceEngineEnabled,
+            )
+            val needsPrefill = !sourceMode && state.mode != LoopPageMode.FREE
+            val next = state.copy(
+                sourceMode = sourceMode,
                 playback = PlaybackState.Playing,
-                prefill = if (state.sourceMode && state.mode != LoopPageMode.FREE) {
-                    PrefillState.FirstBlockLoading
-                } else {
-                    state.prefill
+                prefill = when {
+                    state.mode == LoopPageMode.FREE -> PrefillState.NotStarted
+                    sourceMode -> PrefillState.FirstBlockLoading
+                    // issue 00032:从暂停/停止起播同样要有环缓冲;否则从区间中部起播
+                    // 前缀为空,越过 B 无法环回(静音但进度条照走)。
+                    else -> PrefillState.InProgress(0f)
                 },
-            ) to listOf(LoopPageEffect.Play(state.mode, state.positionMs))
+            )
+            val effects = mutableListOf<LoopPageEffect>()
+            effects += LoopPageEffect.Play(state.mode, state.positionMs)
+            if (needsPrefill) {
+                // Play 先把 sink/播放器准备好(VM 在未 prepare 时会推迟预填到 Play 之后)。
+                effects += LoopPageEffect.StartPrefill(next.window())
+            }
+            next to effects
+        }
     }
 
     /**
@@ -724,6 +798,24 @@ object LoopPageReducer {
         positionMs: Long,
     ): Pair<LoopPageState, List<LoopPageEffect>> =
         state.copy(positionMs = positionMs.coerceIn(0L, state.durationMs)) to emptyList()
+
+    /**
+     * 预览被另一路(主播放)抢占出声权:同步为暂停,并取消后台预填。
+     *
+     * 播放器侧已经 pause 了(见 PreviewPlayer.pauseForOutputExclusivity),这里只负责
+     * 页面状态,避免"界面显示在播、实际没声"的半死态(issue 00034)。
+     */
+    private fun outputPreempted(
+        state: LoopPageState.Ready,
+    ): Pair<LoopPageState, List<LoopPageEffect>> = when (state.playback) {
+        PlaybackState.Playing, is PlaybackState.AwaitingPrefill ->
+            state.copy(
+                playback = PlaybackState.Paused,
+                prefill = PrefillState.NotStarted,
+            ) to listOf(LoopPageEffect.CancelPrefill)
+
+        else -> noEffects(state)
+    }
 
     private fun prefillStarted(
         state: LoopPageState.Ready,
@@ -791,10 +883,10 @@ object LoopPageReducer {
             ?: return state.copy(prefill = partial) to emptyList()
 
         // 前缀够用即可起播:与 PrefillReady 一样补 Play,不再等整环。
+        // 位置不再先写 awaiting.resumeAtMs:等播放器真正落到该位置的采样(issue 00033)。
         val next = state.copy(
             prefill = partial,
             playback = PlaybackState.Playing,
-            positionMs = awaiting.resumeAtMs,
         )
         return next to listOf(LoopPageEffect.Play(awaiting.resumeMode, awaiting.resumeAtMs))
     }
@@ -815,10 +907,10 @@ object LoopPageReducer {
             ?: return state.copy(prefill = PrefillState.Ready) to emptyList()
 
         // 00009:预填完成必须补发 Play(从 await 起点),否则就是“位置在动但无输出”。
+        // 位置不再先写 awaiting.resumeAtMs:等播放器真正落到该位置的采样(issue 00033)。
         val next = state.copy(
             prefill = PrefillState.Ready,
             playback = PlaybackState.Playing,
-            positionMs = awaiting.resumeAtMs,
         )
         return next to listOf(LoopPageEffect.Play(awaiting.resumeMode, awaiting.resumeAtMs))
     }
@@ -839,10 +931,10 @@ object LoopPageReducer {
             ?: return state.copy(prefill = PrefillState.Failed(message)) to emptyList()
 
         // 预填失败不能留下静默等待:降级为直通播放并提示用户。
+        // 位置不先写 awaiting.resumeAtMs:等播放器真实采样(issue 00033)。
         val next = state.copy(
             prefill = PrefillState.Failed(message),
             playback = PlaybackState.Playing,
-            positionMs = awaiting.resumeAtMs,
         )
         return next to listOf(
             LoopPageEffect.Play(awaiting.resumeMode, awaiting.resumeAtMs),
@@ -964,6 +1056,37 @@ object LoopPageReducer {
         LoopPageMode.FREE -> 0L
     }
 
+}
+
+/**
+ * "当前模式/窗口实际是否由 SOURCE 数据源驱动"的**唯一纯判定**(issue 00032)。
+ *
+ * 为什么不直接用全局引擎开关:SOURCE 数据源的时间轴 T=0 恒等于 A,表达不了「0..A 前奏」,
+ * 所以「完整循环」且 A>0 时即使引擎开着也必须走 M3′。旧实现把全局开关直接当页面的
+ * sourceMode,于是页面以为在走 SOURCE:
+ * - 永不启动 M3′ 环缓冲预填 → ring 前缀为空,越过 B 无法 replay = 静音;
+ * - 却把 prefill 置成 FirstBlockLoading,而清理它的首块事件只有 SOURCE 才发 = 永久"加载中"。
+ *
+ * 判定与 [com.zjr.hesimusic.ui.loop.PreviewStartPlan] 共用:播放层调用它的 usesSource,
+ * reducer 调用这里的 usesSource,两边不会漂移。
+ */
+object LoopPageSourcePolicy {
+
+    /** 该模式在该窗口下是否有「0..A 前奏」需要表达:只有 FULL 需要;A=0 时前奏为空。 */
+    fun hasPrelude(mode: LoopPageMode, aMs: Long, bMs: Long): Boolean =
+        mode == LoopPageMode.FULL && aMs > 0L
+
+    /** 该模式能否由 SOURCE 数据源表达(FREE 没有窗口;FULL+A>0 需要前奏)。 */
+    fun sourceExpressible(mode: LoopPageMode, aMs: Long, bMs: Long): Boolean =
+        mode != LoopPageMode.FREE && !hasPrelude(mode, aMs, bMs)
+
+    /** 实际是否走 SOURCE = 引擎开关开 + 有有效窗口 + 模式可表达。 */
+    fun usesSource(
+        mode: LoopPageMode,
+        aMs: Long,
+        bMs: Long,
+        engineEnabled: Boolean,
+    ): Boolean = engineEnabled && bMs > aMs && sourceExpressible(mode, aMs, bMs)
 }
 
 /** [LoopPageState.Ready] 当前 A/B 对应的环形窗口(微秒);UI/effect runner 共用。 */

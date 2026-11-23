@@ -110,6 +110,15 @@ class LoopViewModel @Inject constructor(
         /** 预览侧等待 sink 就绪的重试间隔与上限(约 60s)。 */
         private const val PREVIEW_SEED_RETRY_DELAY_MS = 100L
         private const val PREVIEW_SEED_RETRY_LIMIT = 600
+
+        /**
+         * seek 落地等待上限(issue 00033)。
+         *
+         * 准备期间不接受"seek 前旧位置"的迟到采样;但播放器可能永远不落地(未 prepare/
+         * 数据源异常),超过这个时长就解除冻结,让指针回到真实位置 —— 宁可有偏差,
+         * 也不能永久卡住指针。
+         */
+        private const val SEEK_SETTLE_TIMEOUT_MS = 1_500L
     }
 
     val songId: Long = savedStateHandle.get<Long>(ARG_SONG_ID) ?: -1L
@@ -224,6 +233,23 @@ class LoopViewModel @Inject constructor(
     /** 上一次 SeekTo 是否已经真正应用到已 prepare 的播放器;用于避免 Play 二次 seek。 */
     private var seekAppliedForNextPlay: Long? = null
 
+    /**
+     * 正在等待落地的 seek 代号(issue 00033)。
+     *
+     * 0 = 没在等;>0 = 本次 play/seek 已经调用了播放器 seek,必须等**落地后**的位置采样,
+     * 落地前播放器报出的旧位置(10Hz tick 的迟到采样)不得写回页面,否则就是
+     * "指针先跳到目标、几十 ms 后又退回原位"。
+     *(只在主线程读写:effect 与采样 collector 都在 Main。)*
+     */
+    private var awaitingSeekEpoch: Long = 0L
+
+    private var awaitingSeekSinceMs: Long = 0L
+
+    private val _preparing = MutableStateFlow(false)
+
+    /** true = 已发出播放/seek 意图但播放器还没报告新位置(UI 显示"准备中")。 */
+    val preparing: StateFlow<Boolean> = _preparing.asStateFlow()
+
     // 播放头插值锚点:positionMs 每次 emission 重置锚点,UI 以 60fps 外推
     @Volatile
     private var anchorMs = 0L
@@ -268,6 +294,7 @@ class LoopViewModel @Inject constructor(
             val appliedSeek = seekAppliedForNextPlay
             seekAppliedForNextPlay = null
             try {
+                val seekEpochBefore = previewPlayer.seekAppliedEpoch
                 val previewMode = mode.toPreviewMode()
                 // 00023:区外自由试听状态由页面状态机唯一持有,播放层只照做
                 // (true = 按文件时间播放;false = 正常循环试听)。
@@ -290,8 +317,9 @@ class LoopViewModel @Inject constructor(
                 } else {
                     previewPlayer.play(previewMode, startMs, freeAudition)
                 }
-                anchorMs = startMs
-                anchorElapsedRealtime = SystemClock.elapsedRealtime()
+                // issue 00033:如果本次 play 真的落地了 seek,进入"准备中"并等落地后的
+                // 位置采样;不再把播放头锚点先指到 startMs(那就是"先跳"的来源)。
+                markSeekLanding(seekEpochBefore)
 
                 // 首次起播:预填之前因 sink 未 configure 被推迟;Play 后补做,
                 // 成功则加速环回,失败只记日志,不阻塞播放。
@@ -316,10 +344,11 @@ class LoopViewModel @Inject constructor(
                 seekAppliedForNextPlay = null
                 return
             }
+            val seekEpochBefore = previewPlayer.seekAppliedEpoch
             previewPlayer.seekToDisplayMs(positionMs)
             seekAppliedForNextPlay = positionMs
-            anchorMs = positionMs
-            anchorElapsedRealtime = SystemClock.elapsedRealtime()
+            // 指针不先跳到目标:等播放器报告新位置(issue 00033)。
+            markSeekLanding(seekEpochBefore)
         }
 
         /**
@@ -335,10 +364,10 @@ class LoopViewModel @Inject constructor(
                 return
             }
             Log.i(TAG, "stop rewind target=" + positionMs + " allowFreeAudition=false")
+            val seekEpochBefore = previewPlayer.seekAppliedEpoch
             previewPlayer.seekToDisplayMs(positionMs, allowFreeAudition = false)
             seekAppliedForNextPlay = positionMs
-            anchorMs = positionMs
-            anchorElapsedRealtime = SystemClock.elapsedRealtime()
+            markSeekLanding(seekEpochBefore)
         }
 
         override fun startPrefill(window: LoopWindow) {
@@ -463,15 +492,33 @@ class LoopViewModel @Inject constructor(
             analysisManager.state.collect { state -> handleAnalysisState(state) }
         }
         viewModelScope.launch {
-            previewPlayer.positionMs.collect { ms ->
+            previewPlayer.positionSample.collect { sample ->
+                val now = SystemClock.elapsedRealtime()
+                // issue 00033:准备期间只认"seek 已落地之后"的采样。落地前 ticker 还会
+                // 吐旧位置(10Hz),直接写回页面就是"先跳目标、再退回原位"的回跳。
+                val awaiting = awaitingSeekEpoch
+                if (awaiting > 0L) {
+                    val settled = sample.appliedSeekEpoch >= awaiting
+                    val timedOut = now - awaitingSeekSinceMs >= SEEK_SETTLE_TIMEOUT_MS
+                    if (!settled && !timedOut) return@collect
+                    clearPreparing()
+                }
                 val ready = _pageState.value as? LoopPageState.Ready
                 if (ready != null && ready.playback is PlaybackState.AwaitingPrefill) {
                     // 00009:等待预填期间冻结展示位置,避免“进度条在动但没声音”。
                     return@collect
                 }
-                anchorMs = ms
-                anchorElapsedRealtime = SystemClock.elapsedRealtime()
-                dispatch(LoopPageEvent.Tick(ms))
+                anchorMs = sample.positionMs
+                anchorElapsedRealtime = now
+                dispatch(LoopPageEvent.Tick(sample.positionMs))
+            }
+        }
+        // issue 00035/00034:主播放抢占了出声权(预览被强制暂停),页面必须同步 Paused,
+        // 不能停留在"显示在播、实际没声"的半死态。
+        viewModelScope.launch {
+            previewPlayer.outputPreempted.collect {
+                clearPreparing()
+                dispatch(LoopPageEvent.OutputPreempted)
             }
         }
         viewModelScope.launch {
@@ -994,10 +1041,10 @@ class LoopViewModel @Inject constructor(
      */
     fun interpolatedPositionMs(nowElapsedRealtime: Long): Long {
         val ready = _pageState.value as? LoopPageState.Ready ?: return 0L
-        // 00022:从点击到首帧出声之间,播放器在 buffering,**真实位置一步都没走** ——
-        // 它就是本次操作的落点(seek 目标 / 模式起点),也就是插值锚点。这时禁止外推:
-        // 否则指针按 1s/s 跑到目标前面,首帧出声那一刻再被真实位置拽回来(用户看到的"回跳")。
-        val loading = previewPlayer.buffering.value
+        // 00022/00033:从点击到首帧出声之间,播放器在 buffering 或本次 seek 还没落地,
+        // **真实位置一步都没走** —— 锚点 = 播放器上一次报告的位置(不是目标)。
+        // 这时禁止外推:否则指针会先跑到目标前面,落地那一刻再被真实位置拽回来。
+        val loading = previewPlayer.buffering.value || awaitingSeekEpoch > 0L
         if (loading) {
             // 每帧刷新锚点时刻:解除冻结后的第一帧只从落点多走一帧,不会因为锚点停在
             // 点击时刻而前冲(那是另一种"跳一下")。
@@ -1019,6 +1066,27 @@ class LoopViewModel @Inject constructor(
 
     private fun currentPositionMs(): Long =
         (_pageState.value as? LoopPageState.Ready)?.positionMs ?: 0L
+
+    /**
+     * 记下本次操作 seek 的落地代号并进入"准备中"(issue 00033)。
+     *
+     * @param appliedEpochBefore 调用播放器**之前**读到的 [PreviewPlayer.seekAppliedEpoch]。
+     *   只有代号真的变了(播放器真的 seek 了)才算"在等落地";没准备播放器/没 seek 时
+     *   不能进入准备态,否则指针会白冻住。
+     */
+    private fun markSeekLanding(appliedEpochBefore: Long) {
+        val applied = previewPlayer.seekAppliedEpoch
+        if (applied == appliedEpochBefore) return
+        awaitingSeekEpoch = applied
+        awaitingSeekSinceMs = SystemClock.elapsedRealtime()
+        if (!_preparing.value) _preparing.value = true
+    }
+
+    /** 结束"准备中":落地后的第一帧采样到达、超时兜底、或页面暂停/释放时调用。 */
+    private fun clearPreparing() {
+        awaitingSeekEpoch = 0L
+        if (_preparing.value) _preparing.value = false
+    }
 
     // ------------------------------------------------------------------ 宿主重建(场景 #45)
 
@@ -1138,6 +1206,7 @@ class LoopViewModel @Inject constructor(
 
     fun releasePreview() {
         cancelPrefillInternal()
+        clearPreparing()
         previewPlayer.release()
     }
 
@@ -1147,6 +1216,7 @@ class LoopViewModel @Inject constructor(
 
     override fun onCleared() {
         cancelPrefillInternal()
+        clearPreparing()
         previewPlayer.release()
         super.onCleared()
     }

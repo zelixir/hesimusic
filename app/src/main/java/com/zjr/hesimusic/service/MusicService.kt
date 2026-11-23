@@ -131,8 +131,22 @@ class MusicService : MediaSessionService() {
             // #106：循环中切歌前先彻底退出旧循环（唯一写点在协调器）。
             onExitLoopForNavigation = { loopPlaybackCoordinator.exitForNavigation(forwardingPlayer) },
             // #112：主播放暂停时判断"预览是否还在出声"，避免把共享闸门关死。
-            otherSourceAudible = { audioManager?.isMusicActive == true },
+            // issue 00035：预览已抢到出声权时也必须当成"另一路在响" —— 否则主播放刚
+            // 被预览抢占暂停 400ms 后，共享读闸门会被关掉，把正在出声的预览一起静音。
+            otherSourceAudible = {
+                AudioOutputGate.owner == AudioOutputGate.Owner.PREVIEW ||
+                    audioManager?.isMusicActive == true
+            },
         )
+        // issue 00035：进程级单路出声闸门。预览开始出声时先暂停主播放（由预览侧 claim
+        // 触发这里），保证任一时刻只有一个 sink 在写 AudioTrack。
+        AudioOutputGate.registerMain {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                pauseMainForAudioExclusivity()
+            } else {
+                mainHandler.post { pauseMainForAudioExclusivity() }
+            }
+        }
         // 00027：安装唯一的 claim provider。UI / MediaSession / debug / About 都通过
         // LoopClaimStore 读同一份真值（窗口 = 意图，sourceActive = 源真的在环回）。
         LoopClaimStore.install { songId ->
@@ -311,6 +325,12 @@ class MusicService : MediaSessionService() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 Log.d(TAG, "onIsPlayingChanged: isPlaying=$isPlaying")
+                // issue 00035：主播放真正开始/停止出声时同步出声权。
+                if (isPlaying) {
+                    AudioOutputGate.claimMain()
+                } else if (!player.playWhenReady || player.playbackState == Player.STATE_ENDED) {
+                    AudioOutputGate.releaseMain()
+                }
                 saveCurrentState()
             }
             
@@ -480,6 +500,24 @@ class MusicService : MediaSessionService() {
         }
     }
 
+    /**
+     * 预览抢占出声权时的回调(issue 00035)。
+     *
+     * 主播放若还在出声/准备出声,立即暂停 —— 预览页正在试听时,任何"漏停的主播放"
+     * (restore、外部 play、MediaController 未连接导致 UI pause 落空)都会变成双路。
+     * 走 [sessionPlayer.pause] 而不是直接 pause 底层 player:保持与 UI 暂停同一条路径
+     * (含共享读闸门的延迟复核)。
+     */
+    private fun pauseMainForAudioExclusivity() {
+        if (!sessionPlayer.isPlaying && !sessionPlayer.playWhenReady) return
+        Log.i(TAG, "audio exclusivity: preview took over -> pause main playback")
+        try {
+            sessionPlayer.pause()
+        } catch (t: Throwable) {
+            Log.w(TAG, "pause main for exclusivity failed", t)
+        }
+    }
+
     private fun startPeriodicSave() {
         serviceScope.launch {
             while (isActive) {
@@ -564,6 +602,8 @@ class MusicService : MediaSessionService() {
         Log.d(TAG, "onDestroy: MusicService destroyed, saving final state")
         saveCurrentState() // Save one last time
         saveQueueState()   // Also save queue state
+        AudioOutputGate.unregisterMain()
+        AudioOutputGate.releaseMain()
         sessionPlayer.dispose()
         loopPlaybackCoordinator.release()
         LoopClaimStore.uninstall()

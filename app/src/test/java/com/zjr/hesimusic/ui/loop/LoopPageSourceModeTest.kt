@@ -52,7 +52,8 @@ class LoopPageSourceModeTest {
     )
 
     @Test
-    fun `analysis done in source mode does not start prefill`() {
+    fun `analysis done with full plus prelude falls back to m3 and starts prefill`() {
+        // issue 00032:A=30s>0 的「完整循环」表达不了前奏,必须按 M3′ 处理并真正启动预填。
         val (next, effects) = LoopPageReducer.reduce(
             LoopPageState.Analyzing(AnalysisPhase.DECODING, 0.5f),
             LoopPageEvent.AnalysisDone(
@@ -64,23 +65,45 @@ class LoopPageSourceModeTest {
             ),
         )
         val ready = next as LoopPageState.Ready
-        assertTrue(ready.sourceMode)
+        assertTrue("引擎开但 FULL+A>0 必须回 M3′", !ready.sourceMode)
+        assertTrue("引擎开关本身仍要保留", ready.sourceEngineEnabled)
+        assertTrue(
+            "M3′ 必须启动环缓冲预填,否则越过 B 无法环回",
+            effects.any { it is LoopPageEffect.StartPrefill },
+        )
+    }
+
+    @Test
+    fun `analysis done without prelude still uses source and skips prefill`() {
+        val (next, effects) = LoopPageReducer.reduce(
+            LoopPageState.Analyzing(AnalysisPhase.DECODING, 0.5f),
+            LoopPageEvent.AnalysisDone(
+                songId = songId,
+                candidates = listOf(candidate(0L, 30_000L)),
+                sampleRate = sr,
+                durationMs = 120_000L,
+                sourceMode = true,
+            ),
+        )
+        val ready = next as LoopPageState.Ready
+        assertTrue("A=0 的完整循环可由 SOURCE 表达", ready.sourceMode)
         assertTrue(effects.none { it is LoopPageEffect.StartPrefill })
         assertTrue(effects.none { it is LoopPageEffect.CancelPrefill })
     }
 
     @Test
-    fun `candidate click in source mode emits apply window seek play without prefill`() {
+    fun `candidate click while stopped stays stopped even in source mode`() {
+        // issue 00034:切候选不改变播放状态;停着就继续停着(不再"点候选即试听")。
         val (next, effects) = LoopPageReducer.reduce(
             ready(),
             LoopPageEvent.SelectCandidate(0),
         )
         val ready = next as LoopPageState.Ready
-        assertEquals(PlaybackState.Playing, ready.playback)
-        assertEquals(PrefillState.FirstBlockLoading, ready.prefill)
+        assertEquals(PlaybackState.Stopped, ready.playback)
+        assertEquals(PrefillState.NotStarted, ready.prefill)
         assertTrue(effects.any { it is LoopPageEffect.ApplyWindow })
         assertTrue(effects.any { it is LoopPageEffect.SeekTo })
-        assertTrue(effects.any { it is LoopPageEffect.Play })
+        assertTrue("停着切候选不得自动起播", effects.none { it is LoopPageEffect.Play })
         assertTrue(effects.none { it is LoopPageEffect.StartPrefill })
         assertTrue(effects.none { it is LoopPageEffect.CancelPrefill })
     }

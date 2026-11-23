@@ -140,11 +140,14 @@ class LoopPageReducerRegressionTest {
             base,
             LoopPageEvent.SwitchMode(LoopPageMode.SEAM),
         )
+        // 矩阵夹具引擎关闭(M3′):切模式 = 取消旧预填 + SeekTo(B−5s) + Play + 预填新窗口。
         assertEquals(
-            "首次切接缝检查:一次 SeekTo(B−5s) + Play(SEAM,B−5s)",
+            "首次切接缝检查:SeekTo(B−5s) + Play(SEAM,B−5s) + M3′ 预填",
             listOf(
+                LoopPageEffect.CancelPrefill,
                 LoopPageEffect.SeekTo(55_000L),
                 LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
             ),
             firstEffects,
         )
@@ -158,14 +161,17 @@ class LoopPageReducerRegressionTest {
         assertEquals(
             "第二次点接缝检查也必须 SeekTo(B−5s) + Play(SEAM,B−5s)",
             listOf(
+                LoopPageEffect.CancelPrefill,
                 LoopPageEffect.SeekTo(55_000L),
                 LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
             ),
             secondEffects,
         )
         assertTrue("第二次不得 seek 到区段中间(45s)", 45_000L !in seekTargets(secondEffects))
         val secondReady = afterSecond as LoopPageState.Ready
-        assertEquals("第二次点击后位置回到 B−5s", 55_000L, secondReady.positionMs)
+        // issue 00033:指针**不先跳**到 B−5s,等播放器落地后的采样再更新。
+        assertEquals("点接缝检查不得先移动指针", 35_000L, secondReady.positionMs)
         assertEquals(PlaybackState.Playing, secondReady.playback)
 
         // 播放位置 tick 之后再次点「接缝检查」:仍然回到 B−5s。
@@ -179,12 +185,15 @@ class LoopPageReducerRegressionTest {
         assertEquals(
             "第三次点接缝检查仍回到 B−5s",
             listOf(
+                LoopPageEffect.CancelPrefill,
                 LoopPageEffect.SeekTo(55_000L),
                 LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
             ),
             thirdEffects,
         )
-        assertEquals(55_000L, (afterThird as LoopPageState.Ready).positionMs)
+        // 指针仍停在最后一次播放器报告的位置(56s),不先跳。
+        assertEquals(56_000L, (afterThird as LoopPageState.Ready).positionMs)
     }
 
     @Test
@@ -229,10 +238,12 @@ class LoopPageReducerRegressionTest {
     fun issue00009_selectCandidateWhilePlayingNeverPausesAndPlaysAfterPrefillReady() {
         val (next, effects) = LoopPageReducer.reduce(base, LoopPageEvent.SelectCandidate(1))
 
-        assertTrue("换候选不得产生多余 Pause", effects.none { it is LoopPageEffect.Pause })
+        // issue 00035:播放中切候选必须先暂停旧输出,等新 ring 就绪后只 Play 一次,
+        // 否则"继续播旧内容 + 提前 seek 到新起点 + 预填完成再 seek 回来"会把同一小段播两次。
         assertEquals(
-            "必须取消旧预填 + 为新窗口启动预填 + 回到模式起点",
+            "必须暂停旧输出 + 取消旧预填 + 为新窗口启动预填 + 回到模式起点",
             listOf(
+                LoopPageEffect.Pause,
                 LoopPageEffect.CancelPrefill,
                 LoopPageEffect.StartPrefill(LoopWindow(7L, 10_000_000L, 50_000_000L)),
                 LoopPageEffect.SeekTo(0L),
@@ -263,7 +274,8 @@ class LoopPageReducerRegressionTest {
         val afterReadyState = afterReady as LoopPageState.Ready
         assertEquals(PlaybackState.Playing, afterReadyState.playback)
         assertEquals(PrefillState.Ready, afterReadyState.prefill)
-        assertEquals(0L, afterReadyState.positionMs)
+        // issue 00033:位置由播放器采样决定(上一帧 tick 是 1500ms),预填完成不抢先写 0。
+        assertEquals(1_500L, afterReadyState.positionMs)
     }
 
     @Test
@@ -282,9 +294,10 @@ class LoopPageReducerRegressionTest {
             if (event == LoopPageEvent.CommitWindow) commitEffects = effects
         }
 
-        assertTrue("CommitWindow 不得产生多余 Pause", commitEffects.none { it is LoopPageEffect.Pause })
+        // 播放中改窗口:先暂停旧输出,等新 ring 就绪后只 Play 一次(不重复播同一小段)。
         assertEquals(
             listOf(
+                LoopPageEffect.Pause,
                 LoopPageEffect.CancelPrefill,
                 LoopPageEffect.StartPrefill(LoopWindow(7L, 35_000_000L, 60_000_000L)),
                 LoopPageEffect.SeekTo(0L),
@@ -310,8 +323,11 @@ class LoopPageReducerRegressionTest {
         )
         val (next, effects) = LoopPageReducer.reduce(stopped, LoopPageEvent.TogglePlay)
         assertEquals(
-            "首次起播必须立即 Play,不能等预填",
-            listOf(LoopPageEffect.Play(LoopPageMode.FULL, 0L)),
+            "首次起播必须立即 Play + 启动预填(issue 00032:FULL+A>0 的 M3′ 也要有环缓冲),不能等预填才起播",
+            listOf(
+                LoopPageEffect.Play(LoopPageMode.FULL, 0L),
+                LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
+            ),
             effects,
         )
         val ready = next as LoopPageState.Ready
@@ -688,6 +704,7 @@ object LoopPageMatrix {
         "Delete" to LoopPageEvent.Delete,
         "Back" to LoopPageEvent.Back,
         "Seek" to LoopPageEvent.Seek(70_000L),
+        "OutputPreempted" to LoopPageEvent.OutputPreempted,
     )
 
     private fun window(aMs: Long, bMs: Long): LoopWindow =
@@ -738,56 +755,61 @@ object LoopPageMatrix {
         val candidate = state.candidates[1]
         val (aMs, bMs) = candidateMs(candidate, state.sampleRate, state.durationMs)
         val startMs = modeStart(state.mode, aMs, bMs)
-        val auditionImmediately = state.playback !is PlaybackState.Playing &&
-            state.playback !is PlaybackState.AwaitingPrefill
+        // 矩阵夹具全部是 M3′(引擎关闭):切候选 = 新窗口预填,播放意图才等预填补 Play。
+        val wantsSound = state.playback is PlaybackState.Playing ||
+            state.playback is PlaybackState.AwaitingPrefill
         val next = state.copy(
             selectedCandidate = 1,
             aMs = aMs,
             bMs = bMs,
-            positionMs = startMs,
+            // issue 00034:切候选不改播放状态;issue 00033:指针不先跳。
             drag = DragState.Idle,
-            prefill = PrefillState.InProgress(0f),
-            playback = if (auditionImmediately) {
-                PlaybackState.Playing
-            } else {
-                PlaybackState.AwaitingPrefill(state.mode, startMs)
+            prefill = if (wantsSound) PrefillState.InProgress(0f) else PrefillState.NotStarted,
+            playback = when {
+                state.playback is PlaybackState.Playing ->
+                    PlaybackState.AwaitingPrefill(state.mode, startMs)
+
+                state.playback is PlaybackState.AwaitingPrefill ->
+                    PlaybackState.AwaitingPrefill(state.mode, startMs)
+
+                else -> state.playback
             },
         )
-        val effects = mutableListOf<LoopPageEffect>(
-            LoopPageEffect.CancelPrefill,
-            LoopPageEffect.StartPrefill(window(aMs, bMs)),
-            LoopPageEffect.SeekTo(startMs),
-        )
-        if (auditionImmediately) {
-            effects += LoopPageEffect.Play(state.mode, startMs)
-        }
+        val effects = mutableListOf<LoopPageEffect>()
+        // 播放中切候选:先暂停旧输出,等新 ring 就绪后 Play 一次(避免同一小段播两次)。
+        if (wantsSound) effects += LoopPageEffect.Pause
+        effects += LoopPageEffect.CancelPrefill
+        effects += LoopPageEffect.StartPrefill(window(aMs, bMs))
+        effects += LoopPageEffect.SeekTo(startMs)
         return Expectation.Transition(next, effects)
     }
 
     private fun commitExpected(state: LoopPageState.Ready): Expectation.Transition {
         val startMs = modeStart(state.mode, state.aMs, state.bMs)
-        val active = state.playback is PlaybackState.Playing ||
+        val wantsSound = state.playback is PlaybackState.Playing ||
             state.playback is PlaybackState.AwaitingPrefill
-        val playback = when (state.playback) {
-            PlaybackState.Playing, is PlaybackState.AwaitingPrefill ->
+        val playback = when {
+            state.playback is PlaybackState.Playing ->
+                PlaybackState.AwaitingPrefill(state.mode, startMs)
+
+            state.playback is PlaybackState.AwaitingPrefill ->
                 PlaybackState.AwaitingPrefill(state.mode, startMs)
 
             else -> state.playback
         }
         val next = state.copy(
-            positionMs = startMs,
+            // issue 00033:指针不先跳(矩阵里起始窗口就是 30..60s,FULL 起点 0)。
             drag = DragState.Idle,
-            prefill = if (active) PrefillState.InProgress(0f) else PrefillState.NotStarted,
+            prefill = if (wantsSound) PrefillState.InProgress(0f) else PrefillState.NotStarted,
             playback = playback,
         )
-        return Expectation.Transition(
-            next,
-            listOf(
-                LoopPageEffect.CancelPrefill,
-                LoopPageEffect.StartPrefill(window(state.aMs, state.bMs)),
-                LoopPageEffect.SeekTo(startMs),
-            ),
-        )
+        val effects = mutableListOf<LoopPageEffect>()
+        // 播放中改窗口同样先暂停,等新 ring 就绪后一次性 Play。
+        if (wantsSound) effects += LoopPageEffect.Pause
+        effects += LoopPageEffect.CancelPrefill
+        effects += LoopPageEffect.StartPrefill(window(state.aMs, state.bMs))
+        effects += LoopPageEffect.SeekTo(startMs)
+        return Expectation.Transition(next, effects)
     }
 
     private fun switchExpected(
@@ -795,13 +817,29 @@ object LoopPageMatrix {
         mode: LoopPageMode,
     ): Expectation.Transition {
         val startMs = modeStart(mode, state.aMs, state.bMs)
-        return Expectation.Transition(
-            state.copy(mode = mode, playback = PlaybackState.Playing, positionMs = startMs),
+        // 矩阵夹具引擎关闭 → 点模式一律走 M3′:取消旧预填 + 起播 + 预填新窗口。
+        val next = state.copy(
+            mode = mode,
+            playback = PlaybackState.Playing,
+            auditionOutside = false,
+            // issue 00033:指针不先跳到模式起点。
+            prefill = if (mode == LoopPageMode.FREE) {
+                PrefillState.NotStarted
+            } else {
+                PrefillState.InProgress(0f)
+            },
+        )
+        val effects = if (mode == LoopPageMode.FREE) {
+            listOf(LoopPageEffect.SeekTo(startMs), LoopPageEffect.Play(mode, startMs))
+        } else {
             listOf(
+                LoopPageEffect.CancelPrefill,
                 LoopPageEffect.SeekTo(startMs),
                 LoopPageEffect.Play(mode, startMs),
-            ),
-        )
+                LoopPageEffect.StartPrefill(window(state.aMs, state.bMs)),
+            )
+        }
+        return Expectation.Transition(next, effects)
     }
 
     /** 与 LoopPageReducer.seek 同口径(矩阵用;区外 seek = 自由试听)。 */
@@ -835,11 +873,24 @@ object LoopPageMatrix {
         PlaybackState.Playing, is PlaybackState.AwaitingPrefill ->
             Expectation.Transition(state.copy(playback = PlaybackState.Paused), listOf(LoopPageEffect.Pause))
 
-        PlaybackState.Paused, PlaybackState.Stopped ->
-            Expectation.Transition(
-                state.copy(playback = PlaybackState.Playing),
-                listOf(LoopPageEffect.Play(state.mode, state.positionMs)),
+        PlaybackState.Paused, PlaybackState.Stopped -> {
+            // 矩阵夹具引擎关闭 → M3′:起播 + 预填(issue 00032:FULL+A>0 必须真有环缓冲)。
+            val next = state.copy(
+                playback = PlaybackState.Playing,
+                prefill = if (state.mode == LoopPageMode.FREE) {
+                    PrefillState.NotStarted
+                } else {
+                    PrefillState.InProgress(0f)
+                },
             )
+            val effects = mutableListOf<LoopPageEffect>(
+                LoopPageEffect.Play(state.mode, state.positionMs),
+            )
+            if (state.mode != LoopPageMode.FREE) {
+                effects += LoopPageEffect.StartPrefill(window(state.aMs, state.bMs))
+            }
+            Expectation.Transition(next, effects)
+        }
     }
 
     private fun expectations(): Map<Pair<String, String>, Expectation> {
@@ -932,6 +983,23 @@ object LoopPageMatrix {
                 ),
             )
             expect(stateKey, "SelectCandidate(1)", selectExpected(ready))
+            expect(
+                stateKey,
+                "OutputPreempted",
+                if (ready.playback is PlaybackState.Playing ||
+                    ready.playback is PlaybackState.AwaitingPrefill
+                ) {
+                    Expectation.Transition(
+                        ready.copy(
+                            playback = PlaybackState.Paused,
+                            prefill = PrefillState.NotStarted,
+                        ),
+                        listOf(LoopPageEffect.CancelPrefill),
+                    )
+                } else {
+                    Expectation.NoOp
+                },
+            )
             expect(stateKey, "CommitWindow", commitExpected(ready))
             expect(stateKey, "TogglePlay", toggleExpected(ready))
             expect(
@@ -1125,7 +1193,7 @@ object LoopPageMatrix {
                                 ready.copy(
                                     prefill = PrefillState.Partial(8_000L, 12_000L),
                                     playback = PlaybackState.Playing,
-                                    positionMs = awaiting.resumeAtMs,
+                                    // issue 00033:位置等播放器采样,不先写 resumeAtMs。
                                 ),
                                 listOf(LoopPageEffect.Play(awaiting.resumeMode, awaiting.resumeAtMs)),
                             ),
@@ -1137,7 +1205,6 @@ object LoopPageMatrix {
                                 ready.copy(
                                     prefill = PrefillState.Ready,
                                     playback = PlaybackState.Playing,
-                                    positionMs = awaiting.resumeAtMs,
                                 ),
                                 listOf(LoopPageEffect.Play(awaiting.resumeMode, awaiting.resumeAtMs)),
                             ),
@@ -1149,7 +1216,6 @@ object LoopPageMatrix {
                                 ready.copy(
                                     prefill = PrefillState.Failed("prefill boom"),
                                     playback = PlaybackState.Playing,
-                                    positionMs = awaiting.resumeAtMs,
                                 ),
                                 listOf(
                                     LoopPageEffect.Play(awaiting.resumeMode, awaiting.resumeAtMs),

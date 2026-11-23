@@ -181,22 +181,28 @@ class LoopPageEffectRunnerTest {
         }
 
         // 每次点击:一次 SeekTo(B−5s) + 一次 Play(同批 SeekTo 后 seek=false,不二次 raw seek)
+        // + M3′ 预填新窗口(issue 00032;矩阵夹具引擎关闭)。
         assertEquals(
             listOf(
+                "cancelPrefill",
                 "seek:45000",
                 "play:SEAM:45000:false",
+                "startPrefill:10000000-50000000",
+                "cancelPrefill",
                 "seek:45000",
                 "play:SEAM:45000:false",
+                "startPrefill:10000000-50000000",
             ),
             host.calls,
         )
         assertTrue("重复点击不得 pause/release 播放器", "pause" !in host.calls)
-        assertEquals(45_000L, (state as LoopPageState.Ready).positionMs)
+        // issue 00033:指针不先跳,仍停在播放器最后报告的位置(0)。
+        assertEquals(0L, (state as LoopPageState.Ready).positionMs)
         assertEquals(PlaybackState.Playing, (state as LoopPageState.Ready).playback)
     }
 
     @Test
-    fun selectCandidateOrderIsCancelStartSeekAndNoPause() {
+    fun selectCandidateOrderIsPauseCancelStartSeekAndPlayAfterPrefill() {
         val host = FakeLoopPageHost()
         val state = ready(
             playback = PlaybackState.Playing,
@@ -206,7 +212,9 @@ class LoopPageEffectRunnerTest {
         LoopPageEffectRunner(host).run(effects)
 
         assertEquals(
+            "播放中切候选:先停旧输出再准备新窗口,预填完成后才 Play(不重复播同一小段)",
             listOf(
+                "pause",
                 "cancelPrefill",
                 "startPrefill:10000000-50000000",
                 "seek:0",

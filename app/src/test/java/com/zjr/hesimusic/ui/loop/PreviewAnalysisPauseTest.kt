@@ -142,10 +142,16 @@ class PreviewAnalysisPauseTest {
         assertEquals("A 必须来自新分析结果", 50_000L, ready.aMs)
         assertEquals("B 必须来自新分析结果", 100_000L, ready.bMs)
         assertEquals(
-            "必须把新窗口应用到预览(否则下一次 play 仍播旧 A/B)",
-            listOf(LoopPageEffect.ApplyWindow(expectedWindow)),
+            "必须把新窗口应用到预览(否则下一次 play 仍播旧 A/B);FULL+A>0 还必须启动 M3′ 预填",
+            listOf(
+                LoopPageEffect.ApplyWindow(expectedWindow),
+                LoopPageEffect.StartPrefill(expectedWindow),
+            ),
             effects,
         )
+        // issue 00032:引擎开着但 FULL+A>0 表达不了前奏,页面必须按 M3′ 处理。
+        assertTrue("FULL+前奏必须回 M3′", !ready.sourceMode)
+        assertTrue(ready.sourceEngineEnabled)
         assertTrue("分析完成不得自动起播", effects.none { it is LoopPageEffect.Play })
     }
 
