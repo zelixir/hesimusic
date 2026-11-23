@@ -171,6 +171,28 @@ class LoopCandidatesJsonTest {
     }
 
     @Test
+    fun `双版本字段往返且旧 json 默认为初版`() {
+        val dual = candidate(100L, 200L, score = 0.7, seamQuality = 0.86, legacyScore = 0.54)
+            .copy(
+                algorithm = LoopAlgorithm.FUSED,
+                legacyRank = 3,
+                fusedRank = 1,
+                fusedScore = 0.91,
+            )
+        val roundTrip = LoopCandidatesJson.decode(LoopCandidatesJson.encode(listOf(dual)))
+        assertEquals(dual, roundTrip!!.single())
+
+        val legacy = LoopCandidatesJson.decode(
+            "[{\"startSamples\":100,\"endSamples\":200,\"score\":0.9," +
+                "\"noteDistance\":0.1,\"loudnessDifference\":0.2}]",
+        )!!.single()
+        assertEquals(LoopAlgorithm.LEGACY, legacy.algorithm)
+        assertEquals(-1, legacy.legacyRank)
+        assertEquals(-1, legacy.fusedRank)
+        assertEquals("旧数据 fusedScore 默认等于 score", legacy.score, legacy.fusedScore, 0.0)
+    }
+
+    @Test
     fun `非有限浮点被编码成0而不是非法json`() {
         val weird = candidate(
             start = 10L,

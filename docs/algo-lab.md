@@ -140,6 +140,32 @@ algolab 会走 MediaStore 兜底:首次启动弹一次 `READ_MEDIA_AUDIO` 授权
 
 ---
 
+### 2.3 结果页的「算法版本 + 参数」(issue 00031 追加)
+
+从歌曲列表点歌进入原版结果页(`LoopScreen`)后,algolab 会在波形/试听控制下方多出一块
+「算法版本(algolab)」面板;prod/v2 没有这个面板(共享钩子为 null)。
+
+| 控件 | 行为 |
+|---|---|
+| 版本段选「初版 / 新版(接缝融合)」 | 只切换候选列表的筛选与徽标,不改当前 A/B;点候选才应用/试听 |
+| 「参数设置(权重/精修/N)」 | 打开参数对话框:接缝融合开关、w、corr/RMS/flux、亚拍精修/范围、候选数量 N |
+| 「保存并重算」 | 参数写入 `algolab_loop_settings` 持久化,并对**当前歌曲**重新解码/分析(一次分析同时产出两版) |
+| 候选列表 | 每行带「初版 / 新版」徽标;双版本时额外显示「初版#x / 新版#y · 初版分/融合分」,切版本后仍能比较名次变化 |
+| 候选来源 | 结果页「候选循环点 · 初版/新版」与候选弹层顶部段选,明确当前列表来自哪一版 |
+
+语义与边界:
+
+- **初版行的边界/分数/排名完全来自初版路径**(`anchorStart/End` + `legacyScore/legacyRank`),
+  与正式包结果一致,可用来做「切回初版结果不变」的验收;
+- **新版行使用融合边界**(含亚拍精修)+ `fusedScore/fusedRank`;两版 top N 是并集,
+  同一拍对可能在两版各有一行,靠 `algorithm` 字段区分;
+- 默认参数是「接缝融合开、w=0.50」,所以进入页面一次分析就能同时看到两版;默认选中版本是**初版**;
+- 版本选择与参数都持久化(同一台设备下次进入仍是上次的值);参数只有在点「保存并重算」后
+  才落盘并生效,避免编辑到一半的参数影响当前结果;
+- 关闭接缝融合后只返回初版行,「新版」段选置灰;再打开并重算即可恢复两版。
+
+---
+
 ## 3. 一次分析如何同时得到「初版」与「新版」
 
 这是本 app 的核心约束:**同一次 decoder 输出 + 同一次引擎调用**,绝不为了对比再解码/再分析。
@@ -414,7 +440,7 @@ plt.savefig("candidates.png", dpi=160)
 | 文件 | 作用 |
 |---|---|
 | `app/build.gradle.kts` | 新增 `algolab` flavor(.algolab 后缀、ALGO_LAB=true、label) |
-| `app/src/algolab/AndroidManifest.xml` | 只保留 LabActivity 启动器;整体移除 MainActivity(Lab 自带扫描) |
+| `app/src/algolab/AndroidManifest.xml` | 恢复原版 MainActivity 为唯一 LAUNCHER;Lab 只留应用内入口;bootstrap provider + READ_MEDIA_AUDIO |
 | `app/src/algolab/java/.../LabEngineJni.kt` | JNI 参数直传入口 `analyzeLab` |
 | `app/src/algolab/java/.../LabModels.kt` | 参数/候选模型、JNI 平铺解析、对比/扫描/准确度纯逻辑 |
 | `app/src/algolab/java/.../AlgoLabViewModel.kt` | 单次解码 + 单次分析、曲库扫描(ScanRepository)、状态机、内存采样、导出 |
@@ -422,7 +448,17 @@ plt.savefig("candidates.png", dpi=160)
 | `app/src/algolab/java/.../LabFormat.kt` | UI 共用数字格式化与状态色 |
 | `app/src/algolab/java/.../LabTable.kt` | 双算法对比表 + seamWeight 曲线 |
 | `app/src/algolab/java/.../AlgoLabActivity.kt` | 入口 Activity + ALGO_LAB 守卫 |
-| `app/src/main/cpp/loop_engine/loop_engine_internal.h` | 追加 `LabParams/LabCandidate/LabInfo`;analyzeWithDebug 追加两个默认参数 |
+| `app/src/algolab/java/.../AlgolabBootstrapProvider.kt` | 进程启动接线:Lab 入口/自动导入/点歌进结果页/双算法钩子 |
+| `app/src/algolab/java/.../AlgolabLibraryImport.kt` | 导出 JSON 解析 + `(filePath,startPosition)` 幂等合并计划 |
+| `app/src/algolab/java/.../AlgolabLibraryImporter.kt` | 来源发现/JSON 导入/MediaStore 兜底/指纹跳过 |
+| `app/src/algolab/java/.../AlgolabStartup.kt` | 启动导入进度对话框/权限请求 |
+| `app/src/algolab/java/.../AlgolabEntryPolicy.kt` | 点歌入口判定纯逻辑 |
+| `app/src/algolab/java/.../AlgolabLoopAlgorithm.kt` | 结果页参数持久化 + Lab 双算法映射/引擎调用 |
+| `app/src/algolab/java/.../AlgolabLoopAlgorithmPanel.kt` | 结果页「算法版本 + 参数」面板/候选版本段选 |
+| `app/src/main/java/.../lab/AlgoLabEntry.kt` | main↔algolab 可选钩子(点歌/导入/双算法/版本 Flow/面板) |
+| `app/src/main/java/.../LoopAnalysisManager.kt` | 候选模型加版本/排名;algolab 双算法分支,prod 路径不变 |
+| `app/src/main/java/.../LoopCandidatesJson.kt` | 候选版本/排名/融合分持久化(prod 编码不变) |
+| `app/src/main/java/.../ui/loop/LoopScreen.kt` | 结果页候选版本筛选/徽标/名次行;algolab 面板挂载 || `app/src/main/cpp/loop_engine/loop_engine_internal.h` | 追加 `LabParams/LabCandidate/LabInfo`;analyzeWithDebug 追加两个默认参数 |
 | `app/src/main/cpp/loop_engine/loop_engine.cpp` | 接缝分项拆分、权重/半径参数化、lab 输出;生产默认路径不变 |
 | `app/src/main/cpp/loop_engine/lab_flat.h` | Lab JNI 平铺布局(6 header + 18×N,版本 1) |
 | `app/src/main/cpp/loop_jni.cpp` | 新增 `analyzeLab` 符号;生产符号不变 |

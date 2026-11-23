@@ -109,8 +109,11 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.zjr.hesimusic.BuildConfig
 import com.zjr.hesimusic.data.model.Song
 import kotlinx.coroutines.delay
+import com.zjr.hesimusic.lab.AlgoLabEntry
+import com.zjr.hesimusic.loop.analysis.LoopAlgorithm
 import com.zjr.hesimusic.loop.analysis.WaveformPeaks
 import com.zjr.hesimusic.service.LoopClaimStore
 import com.zjr.hesimusic.ui.common.MusicViewModel
@@ -581,6 +584,16 @@ private fun ResultContent(
     var showCandidateSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
+    // algolab 结果页的「初版/新版」筛选。prod/v2 上 list 里只有初版行、版本流恒为初版,
+    // 下面所有行为与改造前一致(仍显示全部候选)。
+    val algorithmVersion by AlgoLabEntry.algorithmVersion.collectAsState()
+    val dualCandidates = state.candidates.any { it.algorithm == LoopAlgorithm.FUSED }
+    val candidateEntries = remember(state.candidates, algorithmVersion, dualCandidates) {
+        state.candidates.withIndex()
+            .filter { !dualCandidates || it.value.algorithm == algorithmVersion }
+            .toList()
+    }
+
     // 拖拽只在首次进入某个手柄时发 Start,之后发 Move;松手统一 End + CommitWindow。
     var dragHandle by remember { mutableStateOf<LoopHandle?>(null) }
 
@@ -777,10 +790,19 @@ private fun ResultContent(
             }
         }
 
+        // algolab:算法版本 + 参数面板。prod/v2 钩子为 null,这里不渲染。
+        if (BuildConfig.ALGO_LAB) {
+            AlgoLabEntry.loopAlgorithmPanel?.invoke(viewModel)
+        }
+
         // 候选入口(单按钮)+ ModalBottomSheet
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                "候选循环点",
+                if (dualCandidates) {
+                    "候选循环点 · " + algorithmVersion.displayName
+                } else {
+                    "候选循环点"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
@@ -789,7 +811,7 @@ private fun ResultContent(
                 onClick = { showCandidateSheet = true },
                 contentPadding = PaddingValues(horizontal = 12.dp),
             ) {
-                Text("候选(" + candidates.size + ")", fontSize = 12.sp)
+                Text("候选(" + candidateEntries.size + ")", fontSize = 12.sp)
             }
         }
 
@@ -898,6 +920,45 @@ private fun ResultContent(
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
+            if (dualCandidates) {
+                Text(
+                    "候选来源(两版各自排序;同一条可点任一行试听)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    LoopAlgorithm.entries.forEachIndexed { index, algorithm ->
+                        SegmentedButton(
+                            selected = algorithmVersion == algorithm,
+                            onClick = { AlgoLabEntry.selectAlgorithmVersion(algorithm) },
+                            shape = SegmentedButtonDefaults.itemShape(index, 2),
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Text(
+                                    if (algorithm == LoopAlgorithm.LEGACY) "初版" else "新版(接缝融合)",
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                )
+                            },
+                        )
+                    }
+                }
+                Text(
+                    if (algorithmVersion == LoopAlgorithm.LEGACY) {
+                        "初版:排序/边界与正式版初版算法一致"
+                    } else {
+                        "新版:接缝质量融合排序(边界含亚拍精修)"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
             // 必须有**有界**高度才能滚动:ModalBottomSheet 的内容 Column 高度是 wrapContent,
             // weight(1f) 在这里换不到空间,LazyColumn 只会渲染到约一行(issue 00012:后续候选被遮挡)。
             LazyColumn(
@@ -907,7 +968,8 @@ private fun ResultContent(
                     .navigationBarsPadding(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             ) {
-                itemsIndexed(candidates) { index, candidate ->
+                itemsIndexed(candidateEntries, key = { _, entry -> entry.index }) { displayIndex, entry ->
+                    val candidate = entry.value
                     val candidateAMs = if (sampleRate > 0) {
                         (candidate.startSamples * 1000.0 / sampleRate).toLong()
                     } else {
@@ -919,9 +981,9 @@ private fun ResultContent(
                         0L
                     }
                     CandidateRow(
-                        index = index,
-                        isBest = index == 0,
-                        isSelected = index == selectedCandidate,
+                        index = displayIndex,
+                        isBest = displayIndex == 0,
+                        isSelected = entry.index == selectedCandidate,
                         aMs = candidateAMs,
                         bMs = candidateBMs,
                         durationMs = durationMs,
@@ -930,12 +992,16 @@ private fun ResultContent(
                         noteDistance = candidate.noteDistance,
                         loudnessDifference = candidate.loudnessDifference,
                         seamQuality = candidate.seamQuality,
+                        algorithm = candidate.algorithm,
+                        legacyRank = candidate.legacyRank,
+                        fusedRank = candidate.fusedRank,
+                        fusedScore = candidate.fusedScore,
                         onClick = {
-                            viewModel.dispatch(LoopPageEvent.SelectCandidate(index))
+                            viewModel.dispatch(LoopPageEvent.SelectCandidate(entry.index))
                             showCandidateSheet = false
                         },
                     )
-                    if (index < candidates.size - 1) HorizontalDivider()
+                    if (displayIndex < candidateEntries.size - 1) HorizontalDivider()
                 }
             }
         }
@@ -987,6 +1053,11 @@ private fun CandidateRow(
     loudnessDifference: Double,
     /** 接缝质量;0/未知时第二行不显示接缝。 */
     seamQuality: Double,
+    /** 该行由哪一版算法产生(prod 恒为初版;algolab 双版本列表区分来源)。 */
+    algorithm: LoopAlgorithm = LoopAlgorithm.LEGACY,
+    legacyRank: Int = -1,
+    fusedRank: Int = -1,
+    fusedScore: Double = score,
     onClick: () -> Unit,
 ) {
     var showRankingInfo by remember { mutableStateOf(false) }
@@ -1006,12 +1077,39 @@ private fun CandidateRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            "#" + (index + 1),
-            style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 15.sp),
-            fontWeight = FontWeight.SemiBold,
-            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-        )
+        // 只有 algolab 双版本候选才显示「初版/新版」徽标;prod 的 legacyRank/fusedRank
+        // 默认 -1,渲染与改造前逐字一致(仅 #序号)。
+        if (legacyRank >= 0 && fusedRank >= 0) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    algorithm.displayName,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (algorithm == LoopAlgorithm.LEGACY) {
+                        Color(0xFF3FB950)
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+                Text(
+                    "#" + (index + 1),
+                    style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 15.sp),
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                )
+            }
+        } else {
+            Text(
+                "#" + (index + 1),
+                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 15.sp),
+                fontWeight = FontWeight.SemiBold,
+                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            )
+        }
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1053,6 +1151,18 @@ private fun CandidateRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
+                )
+            }
+            // 双版本时给出「这条在另一版排第几」——切版本后仍能一眼比较名次变化。
+            if (legacyRank >= 0 && fusedRank >= 0) {
+                Text(
+                    "初版#" + (legacyRank + 1) + " / 新版#" + (fusedRank + 1) +
+                        " · 初版分 " + String.format(Locale.US, "%.2f", legacyScore) +
+                        " · 融合分 " + String.format(Locale.US, "%.2f", fusedScore),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

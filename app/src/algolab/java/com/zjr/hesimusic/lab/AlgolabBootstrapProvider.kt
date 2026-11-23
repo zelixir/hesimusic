@@ -9,6 +9,8 @@ import android.database.Cursor
 import android.net.Uri
 import com.zjr.hesimusic.BuildConfig
 import com.zjr.hesimusic.data.model.Song
+import com.zjr.hesimusic.loop.analysis.LoopAlgorithm
+import com.zjr.hesimusic.loop.analysis.ProgressSink
 import com.zjr.hesimusic.ui.common.UiNavigationHooks
 
 /**
@@ -28,10 +30,24 @@ class AlgolabBootstrapProvider : ContentProvider() {
 
     override fun onCreate(): Boolean {
         if (!BuildConfig.ALGO_LAB) return true
+        val app = context?.applicationContext ?: return true
         AlgoLabEntry.install(
             openLab = { appContext -> openLabActivity(appContext) },
             onHostCreated = { activity -> AlgolabStartup.onHostCreated(activity) },
             onSongTap = { song -> openLoopScreen(song) },
+            dualAnalyzer = object : AlgoLabDualAnalyzer {
+                override fun analyze(
+                    monoPcm: FloatArray,
+                    sampleRate: Int,
+                    sink: ProgressSink?,
+                ): AlgoLabDualResult? =
+                    AlgolabDualEngine.analyze(app, monoPcm, sampleRate, sink)
+            },
+            loadAlgorithmVersion = { AlgolabLoopSettingsStore.loadAlgorithmVersion(app) },
+            saveAlgorithmVersion = { version ->
+                AlgolabLoopSettingsStore.saveAlgorithmVersion(app, version)
+            },
+            loopAlgorithmPanel = { viewModel -> AlgolabLoopAlgorithmPanel(viewModel) },
         )
         return true
     }

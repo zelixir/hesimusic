@@ -33,6 +33,10 @@ object LoopCandidatesJson {
     private const val FIELD_LOUDNESS = "loudnessDifference"
     private const val FIELD_SEAM = "seamQuality"
     private const val FIELD_LEGACY = "legacyScore"
+    private const val FIELD_ALGORITHM = "algorithm"
+    private const val FIELD_LEGACY_RANK = "legacyRank"
+    private const val FIELD_FUSED_RANK = "fusedRank"
+    private const val FIELD_FUSED_SCORE = "fusedScore"
 
     /** 候选列表 → JSON 字符串;空列表得到 `[]`。 */
     fun encode(candidates: List<LoopCandidateKt>): String {
@@ -51,6 +55,20 @@ object LoopCandidatesJson {
                 .append(formatDouble(candidate.seamQuality))
             sb.append(',').append('"').append(FIELD_LEGACY).append("\":")
                 .append(formatDouble(candidate.legacyScore))
+            // algolab 双版本字段:只在确有版本信息时追加,prod/旧数据的编码逐字不变。
+            if (candidate.algorithm != LoopAlgorithm.LEGACY ||
+                candidate.legacyRank >= 0 ||
+                candidate.fusedRank >= 0
+            ) {
+                sb.append(',').append('"').append(FIELD_ALGORITHM).append("\":\"")
+                    .append(candidate.algorithm.name).append('"')
+                sb.append(',').append('"').append(FIELD_LEGACY_RANK).append("\":")
+                    .append(candidate.legacyRank)
+                sb.append(',').append('"').append(FIELD_FUSED_RANK).append("\":")
+                    .append(candidate.fusedRank)
+                sb.append(',').append('"').append(FIELD_FUSED_SCORE).append("\":")
+                    .append(formatDouble(candidate.fusedScore))
+            }
             sb.append('}')
         }
         sb.append(']')
@@ -120,6 +138,10 @@ object LoopCandidatesJson {
             var loudnessDifference = 0.0
             var seamQuality = 0.0 // 旧 JSON 没有该字段 → 0(未知),UI 不显示接缝
             var legacyScore = 0.0 // 旧 JSON 没有该字段 → 0(未知),UI 回退显示综合分
+            var algorithm = LoopAlgorithm.LEGACY
+            var legacyRank = -1
+            var fusedRank = -1
+            var fusedScore: Double? = null
             skipWs()
             if (peek() == '}') {
                 pos++
@@ -139,6 +161,15 @@ object LoopCandidatesJson {
                     FIELD_LOUDNESS -> loudnessDifference = readDouble()
                     FIELD_SEAM -> seamQuality = readDouble()
                     FIELD_LEGACY -> legacyScore = readDouble()
+                    FIELD_ALGORITHM -> {
+                        algorithm = when (readString().uppercase()) {
+                            "FUSED" -> LoopAlgorithm.FUSED
+                            else -> LoopAlgorithm.LEGACY
+                        }
+                    }
+                    FIELD_LEGACY_RANK -> legacyRank = readLong().toInt()
+                    FIELD_FUSED_RANK -> fusedRank = readLong().toInt()
+                    FIELD_FUSED_SCORE -> fusedScore = readDouble()
                     else -> skipValue()
                 }
                 skipWs()
@@ -159,6 +190,10 @@ object LoopCandidatesJson {
                             loudnessDifference = loudnessDifference,
                             seamQuality = seamQuality,
                             legacyScore = legacyScore,
+                            algorithm = algorithm,
+                            legacyRank = legacyRank,
+                            fusedRank = fusedRank,
+                            fusedScore = fusedScore ?: score,
                         )
                     }
 

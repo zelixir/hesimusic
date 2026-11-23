@@ -4,6 +4,8 @@ import android.util.Log
 import com.zjr.hesimusic.data.dao.SongLoopDao
 import com.zjr.hesimusic.data.model.Song
 import com.zjr.hesimusic.data.model.SongLoop
+import com.zjr.hesimusic.lab.AlgoLabDualResult
+import com.zjr.hesimusic.lab.AlgoLabEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +44,19 @@ sealed interface AnalysisState {
     data class Failed(val message: String) : AnalysisState
 }
 
+/** 候选由哪一版算法产生:初版(与正式包一致)/ 新版(接缝融合)。 */
+enum class LoopAlgorithm {
+    LEGACY,
+    FUSED;
+
+    /** UI 徽标文案(结果页/Lab 共用)。 */
+    val displayName: String
+        get() = when (this) {
+            LEGACY -> "初版"
+            FUSED -> "新版"
+        }
+}
+
 /** 循环候选点的 Kotlin 侧模型(采样点基于源采样率)。 */
 data class LoopCandidateKt(
     val startSamples: Long,
@@ -72,6 +87,17 @@ data class LoopCandidateKt(
      * 两者都是初版语义分)。
      */
     val legacyScore: Double = 0.0,
+    /**
+     * 该行属于哪一版候选列表。algolab 的结果页会同时持有两版候选(初版/新版),
+     * 每行用本字段标记来源;prod/v2 只有初版,保持默认值。
+     */
+    val algorithm: LoopAlgorithm = LoopAlgorithm.LEGACY,
+    /** 初版排名(0-based,全部已评分拍对上的全局排名);-1 = 未知。 */
+    val legacyRank: Int = -1,
+    /** 新版(融合)排名(0-based,接缝候选池内);-1 = 未知。 */
+    val fusedRank: Int = -1,
+    /** 新版融合分;默认等于 [score](prod/旧数据)。 */
+    val fusedScore: Double = score,
 )
 
 /**
@@ -174,26 +200,60 @@ class LoopAnalysisManager @Inject constructor(
             val peaksMs = System.currentTimeMillis() - peaksStart
 
             val analyzeStart = System.currentTimeMillis()
-            val flat = try {
-                withContext(Dispatchers.Default) {
-                    val sink = ProgressSink { fraction ->
-                        if (cancelRequested) throw CancellationException("分析已取消")
-                        tracker.onAnalyze(fraction)
+            // algolab:同一次解码后由 Lab 引擎一次产出初版 + 新版两套候选。
+            // prod/demo/v2 上 dualAnalyzer 恒为 null,下面的生产引擎路径逐字不变。
+            val dualAnalyzer = AlgoLabEntry.dualAnalyzer
+            val dualResult: AlgoLabDualResult? = if (dualAnalyzer != null) {
+                try {
+                    withContext(Dispatchers.Default) {
+                        dualAnalyzer.analyze(
+                            mono.data,
+                            mono.sampleRate,
+                            ProgressSink { fraction ->
+                                if (cancelRequested) throw CancellationException("分析已取消")
+                                tracker.onAnalyze(fraction)
+                            },
+                        )
                     }
-                    LoopEngineJni.analyzePcm(
-                        mono.data, mono.sampleRate, DEFAULT_MAX_CANDIDATES, sink,
-                    )
+                } catch (e: CancellationException) {
+                    if (cancelRequested) {
+                        _state.value = AnalysisState.Failed("分析已取消")
+                        return true
+                    }
+                    _state.value = AnalysisState.Idle
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "algolab dual analysis failed; fall back to production engine", e)
+                    null
                 }
-            } catch (e: CancellationException) {
-                if (cancelRequested) {
-                    _state.value = AnalysisState.Failed("分析已取消")
+            } else {
+                null
+            }
+            val flat = if (dualResult?.candidates?.isNotEmpty() == true) {
+                // dual 已产出候选,不再跑第二遍生产引擎(否则等于解码一次分析两次)。
+                DoubleArray(0)
+            } else {
+                try {
+                    withContext(Dispatchers.Default) {
+                        val sink = ProgressSink { fraction ->
+                            if (cancelRequested) throw CancellationException("分析已取消")
+                            tracker.onAnalyze(fraction)
+                        }
+                        LoopEngineJni.analyzePcm(
+                            mono.data, mono.sampleRate, DEFAULT_MAX_CANDIDATES, sink,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    if (cancelRequested) {
+                        _state.value = AnalysisState.Failed("分析已取消")
+                        return true
+                    }
+                    _state.value = AnalysisState.Idle
+                    throw e
+                } catch (e: Exception) {
+                    _state.value = AnalysisState.Failed(e.message ?: "循环点分析失败")
                     return true
                 }
-                _state.value = AnalysisState.Idle
-                throw e
-            } catch (e: Exception) {
-                _state.value = AnalysisState.Failed(e.message ?: "循环点分析失败")
-                return true
             }
             val analyzeMs = System.currentTimeMillis() - analyzeStart
 
@@ -227,7 +287,25 @@ class LoopAnalysisManager @Inject constructor(
             // 收尾(解析候选/落库)只走最后 5%;台阶由 100ms 心跳逐步补齐到 0.95。
             tracker.onFinalizing()
 
-            val candidates = LoopCandidates.parse(flat)
+            val candidates = (dualResult?.candidates?.takeIf { it.isNotEmpty() }
+                ?: LoopCandidates.parse(flat)).let { parsed ->
+                // 当前版本是新版时把新版行放前面,reducer 默认选第 0 个就是融合 top1;
+                // 初版(prod 恒为初版)保持原顺序,行为不变。
+                if (dualResult != null && AlgoLabEntry.algorithmVersion.value == LoopAlgorithm.FUSED) {
+                    parsed.sortedWith(compareBy { it.algorithm != LoopAlgorithm.FUSED })
+                } else {
+                    parsed
+                }
+            }
+            if (dualResult != null) {
+                Log.i(
+                    TAG,
+                    "algolab dual candidates=" + candidates.size +
+                        " seamEnabled=" + dualResult.seamEnabled +
+                        " legacy=" + candidates.count { it.algorithm == LoopAlgorithm.LEGACY } +
+                        " fused=" + candidates.count { it.algorithm == LoopAlgorithm.FUSED },
+                )
+            }
             if (candidates.isEmpty()) {
                 _state.value = AnalysisState.Failed("未找到合适的循环点")
                 return true
