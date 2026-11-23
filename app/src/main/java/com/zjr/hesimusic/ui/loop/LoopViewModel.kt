@@ -121,6 +121,14 @@ class LoopViewModel @Inject constructor(
          * 也不能永久卡住指针。
          */
         private const val SEEK_SETTLE_TIMEOUT_MS = 1_500L
+
+        /**
+         * SOURCE 首块加载提示的最长等待(issue 00036)。
+         *
+         * 暂停态 seek 现在会 Play,正常情况下首块 20~300ms 就绪并清掉提示;
+         * 若数据源异常/换源失败,必须有出口,不能永远显示"正在准备音轨"。
+         */
+        private const val FIRST_BLOCK_TIMEOUT_MS = 4_000L
     }
 
     val songId: Long = savedStateHandle.get<Long>(ARG_SONG_ID) ?: -1L
@@ -258,6 +266,9 @@ class LoopViewModel @Inject constructor(
     private var awaitingSeekEpoch: Long = 0L
 
     private var awaitingSeekSinceMs: Long = 0L
+
+    /** SOURCE 首块加载提示的超时看门狗(issue 00036)。 */
+    private var firstBlockTimeoutJob: Job? = null
 
     private val _preparing = MutableStateFlow(false)
 
@@ -541,6 +552,29 @@ class LoopViewModel @Inject constructor(
                 if (epoch <= 0L) return@collect
                 clearPreparing()
                 dispatch(LoopPageEvent.OutputPreempted)
+            }
+        }
+        // issue 00036:"正在准备音轨"(SOURCE 首块)必须有出口 —— 正常首块到达会清掉,
+        // 数据源异常时超时一次明确结束准备态并提示,绝不永久挂起。
+        viewModelScope.launch {
+            _pageState.collect { state ->
+                val loading = (state as? LoopPageState.Ready)?.prefill is PrefillState.FirstBlockLoading
+                if (!loading) {
+                    firstBlockTimeoutJob?.cancel()
+                    firstBlockTimeoutJob = null
+                    return@collect
+                }
+                if (firstBlockTimeoutJob?.isActive == true) return@collect
+                firstBlockTimeoutJob = viewModelScope.launch {
+                    delay(FIRST_BLOCK_TIMEOUT_MS)
+                    val ready = _pageState.value as? LoopPageState.Ready ?: return@launch
+                    if (ready.prefill !is PrefillState.FirstBlockLoading) return@launch
+                    Log.w(TAG, "source first block timeout -> clear preparing hint")
+                    dispatch(LoopPageEvent.PrefillFailed("试听音轨加载超时"))
+                    if (ready.sourceMode) {
+                        _notice.value = "试听音轨加载超时，已按直通播放"
+                    }
+                }
             }
         }
         viewModelScope.launch {

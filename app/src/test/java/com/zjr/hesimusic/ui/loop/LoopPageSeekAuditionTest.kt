@@ -1,5 +1,6 @@
 package com.zjr.hesimusic.ui.loop
 
+import com.zjr.hesimusic.loop.LoopWindow
 import com.zjr.hesimusic.ui.loop.state.DragState
 import com.zjr.hesimusic.ui.loop.state.LoopPageEffect
 import com.zjr.hesimusic.ui.loop.state.LoopPageEvent
@@ -143,7 +144,9 @@ class LoopPageSeekAuditionTest {
     }
 
     @Test
-    fun seekInsideWhilePausedKeepsPaused() {
+    fun seekInsideWhilePausedStartsPlayback() {
+        // issue 00036:暂停态 seek 的意图是 seek + 播放,不能只 seek 后停在暂停态
+        // (旧行为会让 SOURCE 首块永远没人触发 → 一直显示"正在准备音轨")。
         val outside = ready(
             auditionOutside = true,
             playback = PlaybackState.Paused,
@@ -151,8 +154,69 @@ class LoopPageSeekAuditionTest {
         )
         val (next, effects) = LoopPageReducer.reduce(outside, LoopPageEvent.Seek(45_000L))
         val ready = next as LoopPageState.Ready
-        assertEquals("暂停态鼠标 seek 不得擅自起播", PlaybackState.Paused, ready.playback)
-        assertEquals(listOf(LoopPageEffect.SeekTo(45_000L)), effects)
+        assertEquals(PlaybackState.Playing, ready.playback)
+        assertEquals(
+            "必须先 SeekTo 目标再从目标 Play(同批 SeekTo 已到位,runner 会 seek=false)",
+            listOf(
+                LoopPageEffect.SeekTo(45_000L),
+                LoopPageEffect.Play(LoopPageMode.LOOP_ONLY, 45_000L),
+            ),
+            effects,
+        )
+        // 00033/00036:指针不先跳,等播放器落地后的采样。
+        assertEquals(10_000L, ready.positionMs)
+    }
+
+    @Test
+    fun pausedSeekInM3StartsPlaybackAndKeepsPrefilling() {
+        val paused = ready(
+            playback = PlaybackState.Paused,
+            prefill = PrefillState.NotStarted,
+            sourceMode = false,
+            positionMs = 35_000L,
+        )
+        val (next, effects) = LoopPageReducer.reduce(paused, LoopPageEvent.Seek(45_000L))
+        val ready = next as LoopPageState.Ready
+        assertEquals(PlaybackState.Playing, ready.playback)
+        assertEquals(
+            "M3′ 暂停态 seek:SeekTo → Play → 继续把剩余窗口填满(后续越过 B 才能环回)",
+            listOf(
+                LoopPageEffect.SeekTo(45_000L),
+                LoopPageEffect.Play(LoopPageMode.LOOP_ONLY, 45_000L),
+                LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
+            ),
+            effects,
+        )
+        assertEquals("指针不先跳", 35_000L, ready.positionMs)
+
+        // 播放器报告落地位置后,指针才到目标;这一拍不得把播放状态打回暂停。
+        val (ticked, tickEffects) = LoopPageReducer.reduce(ready, LoopPageEvent.Tick(45_000L))
+        assertTrue(tickEffects.isEmpty())
+        val tickedReady = ticked as LoopPageState.Ready
+        assertEquals(45_000L, tickedReady.positionMs)
+        assertEquals(PlaybackState.Playing, tickedReady.playback)
+    }
+
+    @Test
+    fun awaitingPrefillSeekInsideRestartsAtNewTarget() {
+        // 等预填期间 seek:旧实现会保留旧 resumeAtMs,预填完成后又跳回旧起点。
+        val awaiting = ready(
+            playback = PlaybackState.AwaitingPrefill(LoopPageMode.LOOP_ONLY, 30_000L),
+            prefill = PrefillState.InProgress(0.4f),
+            sourceMode = false,
+            positionMs = 0L,
+        )
+        val (next, effects) = LoopPageReducer.reduce(awaiting, LoopPageEvent.Seek(45_000L))
+        val ready = next as LoopPageState.Ready
+        assertEquals(PlaybackState.Playing, ready.playback)
+        assertEquals(
+            listOf(
+                LoopPageEffect.SeekTo(45_000L),
+                LoopPageEffect.Play(LoopPageMode.LOOP_ONLY, 45_000L),
+                LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
+            ),
+            effects,
+        )
     }
 
     @Test

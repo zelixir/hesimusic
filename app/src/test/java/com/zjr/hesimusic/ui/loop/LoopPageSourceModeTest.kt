@@ -135,6 +135,20 @@ class LoopPageSourceModeTest {
     }
 
     @Test
+    fun `source first block timeout always clears the loading hint`() {
+        // issue 00036:"正在准备音轨"必须有出口 —— 超时/失败必须结束 FirstBlockLoading。
+        val state = ready(prefill = PrefillState.FirstBlockLoading)
+        val (next, effects) = LoopPageReducer.reduce(
+            state,
+            LoopPageEvent.PrefillFailed("试听音轨加载超时"),
+        )
+        val ready = next as LoopPageState.Ready
+        assertEquals(PrefillState.NotStarted, ready.prefill)
+        assertTrue(effects.isEmpty())
+        assertEquals(PlaybackState.Stopped, ready.playback)
+    }
+
+    @Test
     fun `prefill events are ignored in source mode`() {
         val state = ready(prefill = PrefillState.FirstBlockLoading)
         val (next, effects) = LoopPageReducer.reduce(state, LoopPageEvent.PrefillProgress(0.5f))

@@ -170,6 +170,12 @@ class MusicService : MediaSessionService() {
 
         restorePlaybackState()
         setupPlayerListeners()
+        // issue 00035:主播放可能在监听建立前就被 restore 起播(错过 onIsPlayingChanged),
+        // 这里补一次出声权声明;否则预览 claim 时闸门以为"没人出声",会漏停主播放。
+        if (player.isPlaying) {
+            Log.i(TAG, "audio exclusivity: main already playing after restore -> claim output")
+            AudioOutputGate.claimMain()
+        }
         startPeriodicSave()
         startSourceGateGuard()
         

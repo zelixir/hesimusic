@@ -979,11 +979,17 @@ object LoopPageReducer {
     }
 
     /**
-     * 波形点击/时间 seek(issue 00023)。
+     * 波形点击/时间 seek(issue 00023 + 00036)。
      *
-     * 循环区外 = 自由试听(按文件时间),区外 seek **不再被折回 [A,B)**;
-     * 拖回区间内自动恢复循环(同一 A/B/模式)。只产出一个 [LoopPageEffect.SeekTo]:
-     * 真正的换源/恢复由 PreviewPlayer 按目标位置自行完成,UI 不额外加等待、不重建播放器。
+     * 语义:
+     * - **暂停态 seek = seek + 播放**(issue 00036):用户点波形/时间条就是"从这里听",
+     *   必须产出 Play,不能只 seek 后留在暂停态(也不许卡在"正在准备音轨");
+     * - 已在等预填(AwaitingPrefill)时 seek:把播放意图落到新目标并立即 Play,避免
+     *   预填完成后又跳回旧的 resumeAtMs;
+     * - 循环区外 = 自由试听(按文件时间),区外 seek 不再被折回 [A,B);
+     * - 拖回区间内自动恢复循环(同一 A/B/模式);
+     * - 指针:暂停/等预填态不先跳(准备期间"准备中",落地采样再更新,issue 00033);
+     *   播放中 seek 保持"跟随拖动"的原行为。
      */
     private fun seek(
         state: LoopPageState.Ready,
@@ -994,26 +1000,37 @@ object LoopPageReducer {
         // 回区间 = 要重新装循环窗口/数据源:给一个"首块加载中"弱提示,READY 事件会清掉;
         // 它不阻塞交互(不冻结位置、不禁用控件)。
         val restoring = state.auditionOutside && !outside
-        val switching = outside != state.auditionOutside
-        val intentToPlay = state.playback is PlaybackState.Playing ||
-            state.playback is PlaybackState.AwaitingPrefill
+
+        // issue 00036:暂停态 seek 的意图是 seek + 播放;AwaitingPrefill 也是播放意图。
+        val resumeFromPause = state.playback is PlaybackState.Paused
+        val awaiting = state.playback is PlaybackState.AwaitingPrefill
+        val startPlayback = resumeFromPause || awaiting
+        val intentToPlay = startPlayback || state.playback is PlaybackState.Playing
+
         val prefill = when {
             restoring && state.sourceMode -> PrefillState.FirstBlockLoading
             outside -> PrefillState.NotStarted
-            state.sourceMode && state.mode != LoopPageMode.FREE &&
-                state.playback is PlaybackState.Playing -> PrefillState.FirstBlockLoading
+            // M3′ 不用首块提示(它走环缓冲预填/Play 后捕获);SOURCE 才需要。
+            state.sourceMode && state.mode != LoopPageMode.FREE && intentToPlay ->
+                PrefillState.FirstBlockLoading
             else -> state.prefill
         }
-        // 模式切换(区外/回区间)时不再等预填:AwaitingPrefill 转 Playing 并补一次 Play,
-        // 保证"位置到了就一定有声音意图",不留下永远等不到的补发。
-        val awaiting = state.playback is PlaybackState.AwaitingPrefill
-        val playback = if (switching && awaiting) PlaybackState.Playing else state.playback
+        val playback = if (startPlayback) PlaybackState.Playing else state.playback
         val effects = mutableListOf<LoopPageEffect>(LoopPageEffect.SeekTo(target))
-        if (switching && awaiting && intentToPlay) {
+        if (startPlayback) {
+            // issue 00036:暂停态/等预填态 seek 必须真的起播。同批已有同位置 SeekTo,
+            // runner 会把 Play 以 seek=false 执行(不会二次 raw seek)。
             effects += LoopPageEffect.Play(state.mode, target)
+            if (!state.sourceMode && state.mode != LoopPageMode.FREE &&
+                state.prefill != PrefillState.Ready
+            ) {
+                // M3′:把剩余窗口继续填满,后续越过 B 才能无限环回;完成/失败只影响提示。
+                effects += LoopPageEffect.StartPrefill(state.window())
+            }
         }
         return state.copy(
-            positionMs = target,
+            // 暂停/等预填态:指针等播放器落地采样再动(issue 00033/00036);播放中跟随拖动。
+            positionMs = if (startPlayback) state.positionMs else target,
             auditionOutside = outside,
             prefill = prefill,
             playback = playback,

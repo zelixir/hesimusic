@@ -93,8 +93,9 @@ object AudioOutputGate {
             if (previous == Owner.MAIN) return previous
             owner = Owner.MAIN
             previewOwner = null
-            // 只有之前确实是预览在出声才需要停它;没人出声时不要无谓地打扰任何一路。
-            if (previous == Owner.PREVIEW) callbacks.addAll(previewPreempts.values)
+            // 除了"本来就是我"之外都通知:如果之前是 null 但预览其实在出声
+            // (比如错过了归主声明),也必须把它停掉。回调自身会判断是否真的在播。
+            if (previous != Owner.MAIN) callbacks.addAll(previewPreempts.values)
         }
         callbacks.forEach { invokeSafely(it) }
         return previous
@@ -113,8 +114,10 @@ object AudioOutputGate {
             previous = owner
             owner = Owner.PREVIEW
             previewOwner = token
-            // 只有主播放真的在出声时才需要停它(防止分析页光点一下就把主播放 pause 掉)。
-            if (previous == Owner.MAIN) mainPreempt?.let { callbacks.add(it) }
+            // 同 claimMain:previously null 也通知 —— 主播放可能在闸门没记录时就在响
+            // (restore/监听建立前已起播),漏掉这一下就是"预览 + 主播放两路同时出声"。
+            // 回调自身会判断是否真的在播,空闲时是 no-op。
+            if (previous != Owner.PREVIEW) mainPreempt?.let { callbacks.add(it) }
             // 其它预览实例(旧页面/旧 ViewModel)若还注册着,一律停掉:预览之间也必须互斥。
             previewPreempts.forEach { (registered, callback) ->
                 if (registered !== token) callbacks.add(callback)

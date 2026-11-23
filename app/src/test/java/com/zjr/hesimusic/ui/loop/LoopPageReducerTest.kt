@@ -842,28 +842,36 @@ object LoopPageMatrix {
         return Expectation.Transition(next, effects)
     }
 
-    /** 与 LoopPageReducer.seek 同口径(矩阵用;区外 seek = 自由试听)。 */
+    /** 与 LoopPageReducer.seek 同口径(矩阵用;区外 seek = 自由试听;暂停态 seek = seek+播放)。 */
     private fun seekExpected(state: LoopPageState.Ready): Expectation.Transition {
         val target = 70_000L
         val outside = state.loopArmed() && !state.isInsideLoop(target)
         val restoring = state.auditionOutside && !outside
-        val switching = outside != state.auditionOutside
-        val awaiting = state.playback is PlaybackState.AwaitingPrefill
+        val startPlayback = state.playback is PlaybackState.Paused ||
+            state.playback is PlaybackState.AwaitingPrefill
+        val intentToPlay = startPlayback || state.playback is PlaybackState.Playing
         val prefill = when {
             restoring && state.sourceMode -> PrefillState.FirstBlockLoading
             outside -> PrefillState.NotStarted
-            state.sourceMode && state.mode != LoopPageMode.FREE &&
-                state.playback is PlaybackState.Playing -> PrefillState.FirstBlockLoading
+            state.sourceMode && state.mode != LoopPageMode.FREE && intentToPlay ->
+                PrefillState.FirstBlockLoading
             else -> state.prefill
         }
         val effects = mutableListOf<LoopPageEffect>(LoopPageEffect.SeekTo(target))
-        if (switching && awaiting) effects += LoopPageEffect.Play(state.mode, target)
+        if (startPlayback) {
+            effects += LoopPageEffect.Play(state.mode, target)
+            if (!state.sourceMode && state.mode != LoopPageMode.FREE &&
+                state.prefill != PrefillState.Ready
+            ) {
+                effects += LoopPageEffect.StartPrefill(window(state.aMs, state.bMs))
+            }
+        }
         return Expectation.Transition(
             state.copy(
-                positionMs = target,
+                positionMs = if (startPlayback) state.positionMs else target,
                 auditionOutside = outside,
                 prefill = prefill,
-                playback = if (switching && awaiting) PlaybackState.Playing else state.playback,
+                playback = if (startPlayback) PlaybackState.Playing else state.playback,
             ),
             effects,
         )

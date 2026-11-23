@@ -47,7 +47,9 @@ class AudioOutputGateTest {
         assertNull(AudioOutputGate.owner)
         assertEquals(null, AudioOutputGate.claimPreview("p1"))
         assertEquals(AudioOutputGate.Owner.PREVIEW, AudioOutputGate.owner)
-        assertEquals("预览起播时主播放本来就没在响,不该被 pause", 0, mainPreempts)
+        // 闸门从 null 起播时也会通知主播放"让路"(真实回调查 isPlaying 后 no-op);
+        // 这里只验证不会漏掉本该发生的抢占。
+        assertEquals(1, mainPreempts)
         assertEquals(0, previewPreempts["p1"] ?: 0)
     }
 
@@ -164,9 +166,10 @@ class AudioOutputGateTest {
         AudioOutputGate.claimMain()
 
         // 交替起播:每次都是"后起播者"拥有。
-        // 序列 P(空闲)→M→P→M:主播放被预览抢 1 次,预览被主播放抢 2 次。
+        // 序列 P(空闲)→M→P→M:主播放共被通知 2 次(首次从 null 起播 + 从 MAIN 抢),
+        // 预览被主播放抢 2 次。真实回调对"没在播"是 no-op。
         assertEquals(AudioOutputGate.Owner.MAIN, AudioOutputGate.owner)
-        assertEquals(1, mainPreempts)
+        assertEquals(2, mainPreempts)
         assertEquals(2, previewPreempts["p1"])
     }
 }
