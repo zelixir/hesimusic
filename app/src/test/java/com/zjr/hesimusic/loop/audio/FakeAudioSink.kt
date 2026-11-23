@@ -53,6 +53,15 @@ class FakeAudioSink : AudioSink {
     var requireMonotonicPts: Boolean = false
     private var lastAcceptedPtsUs: Long = Long.MIN_VALUE
 
+    /**
+     * 模拟 DefaultAudioSink 的 inputBuffer 契约（00032）：
+     * 上一次没吃完的 ByteBuffer 必须原样重传，否则真实 delegate 会抛
+     * Assertions.checkArgument(inputBuffer == buffer) -> ExoPlaybackException。
+     * 打开后，违反契约时 [handleBuffer] 直接抛 IllegalArgumentException。
+     */
+    var strictInputBufferContract: Boolean = false
+    private var ownedInputBuffer: java.nio.ByteBuffer? = null
+
     private var listener: AudioSink.Listener? = null
     private var playbackParameters: PlaybackParameters = PlaybackParameters.DEFAULT
     private var skipSilence: Boolean = false
@@ -73,6 +82,7 @@ class FakeAudioSink : AudioSink {
     override fun configure(format: Format, bufferSize: Int, audioTrackChannelConfig: IntArray?) {
         configureCalls += 1
         ended = false
+        ownedInputBuffer = null
         val channels = format.channelCount.coerceAtLeast(1)
         val bytesPerSample = when (format.pcmEncoding) {
             C.ENCODING_PCM_8BIT -> 1
@@ -93,6 +103,31 @@ class FakeAudioSink : AudioSink {
     }
 
     override fun handleBuffer(
+        buffer: ByteBuffer,
+        presentationTimeUs: Long,
+        encodedAccessUnitCount: Int,
+    ): Boolean {
+        if (strictInputBufferContract) {
+            val owned = ownedInputBuffer
+            if (owned != null && owned !== buffer) {
+                throw IllegalArgumentException(
+                    "inputBuffer contract violated: delegate still owns another buffer",
+                )
+            }
+        }
+        val result = try {
+            handleBufferInternal(buffer, presentationTimeUs, encodedAccessUnitCount)
+        } catch (t: Throwable) {
+            ownedInputBuffer = null
+            throw t
+        }
+        if (strictInputBufferContract) {
+            ownedInputBuffer = if (buffer.hasRemaining()) buffer else null
+        }
+        return result
+    }
+
+    private fun handleBufferInternal(
         buffer: ByteBuffer,
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
@@ -193,14 +228,17 @@ class FakeAudioSink : AudioSink {
     override fun flush() {
         flushCalls += 1
         ended = false
+        ownedInputBuffer = null
     }
 
     override fun reset() {
         resetCalls += 1
         ended = false
+        ownedInputBuffer = null
     }
 
     override fun release() {
         releaseCalls += 1
+        ownedInputBuffer = null
     }
 }

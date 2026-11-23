@@ -1147,12 +1147,23 @@ class LoopPcmEngine {
         exitReplayToCaptureLocked()
     }
 
-    /** delegate 连续多次接受 0 字节（重放 chunk 卡住）时由 sink 调用：自愈回捕获。 */
+    /**
+     * delegate 长时间接受 0 字节（重放 chunk 卡住）时由 sink 调用：自愈回捕获 + 请求降级。
+     *
+     * 00032 真机：卡住时如果只悄悄退出重放，源输入 PTS 已经越过 B，后续只会直通到尾奏；
+     * 这里同时发一次 degrade（当前轮起点前 250ms 预卷，下限 A），主机 seek 回去重新捕获，
+     * 才能恢复环回。
+     * 降级回调与覆盖耗尽路径同口径：每次 flush 后只武装一次。
+     */
     @Synchronized
     fun onReplayStuck() {
         if (state != State.REPLAYING) return
         replaySelfHealCount += 1L
         replayBlocked = true
+        if (degradeCallbackArmed) {
+            degradeCount += 1L
+            notifyDegradeLocked()
+        }
         exitReplayToCaptureLocked()
     }
 

@@ -81,9 +81,22 @@ class LoopAudioSink(
     private var positionPumpCalls: Long = 0L
     private var lastPerfLogNanos: Long = 0L
 
-    // 活性看门狗：pendingReplay 连续多轮零消费时自愈，绝不永久卡 REPLAYING。
+    // 活性看门狗：pendingReplay 长时间零消费时自愈，绝不永久卡 REPLAYING。
     private var stuckReplayAttempts: Int = 0
     private var stuckReplaySinceNanos: Long = 0L
+
+    /**
+     * 00032 真机：重放零消费判定必须按**墙钟**，不能按调用次数。
+     *
+     * 重放泵由 getCurrentPositionUs/handleBuffer 以 ~200Hz 驱动，AudioTrack 满时
+     * 连续 20 次「0 消费」只要几十~100ms —— 这是正常背压，不是卡死。旧实现 20 次即自愈，
+     * 会在健康播放中突然放弃重放并丢掉 delegate 仍持有的输入 buffer，下一段源输入
+     * 触发 DefaultAudioSink 的 checkArgument(inputBuffer == buffer) -> ExoPlaybackException。
+     *
+     * 默认 250ms（远大于一次 AudioTrack 排空），测试可通过 internal var 缩短。
+     */
+    internal var stuckReplayTimeoutNanos: Long = STUCK_REPLAY_TIMEOUT_NANOS
+    internal var maxStuckReplayWrites: Int = MAX_STUCK_REPLAY_WRITES
 
     /** 最近一次成功交给 delegate 的起始媒体 PTS（含 offset 域）；用于拒绝倒退重放。 */
     private var lastDelegatePtsUs: Long = Long.MIN_VALUE
@@ -297,7 +310,7 @@ class LoopAudioSink(
             // 必须立刻退出重放转 CAPTURING，否则 pump 无有效帧会永久卡死。
             val w = controller.window
             if (w != null && mediaPts < w.loopStartUs && engine.onPreludeInput(mediaPts)) {
-                pendingReplay = null
+                dropPendingReplaySafely()
                 try {
                     Log.w("LoopPerf", "replay->capture prelude mediaPtsUs=" + mediaPts + " A=" + w.loopStartUs)
                 } catch (_: Throwable) {
@@ -311,7 +324,7 @@ class LoopAudioSink(
                     return true
                 }
                 if (engine.state != LoopPcmEngine.State.REPLAYING) {
-                    pendingReplay = null
+                    dropPendingReplaySafely()
                 }
                 logInputState("rephase", mediaPts, stateBefore)
                 if (engine.state == LoopPcmEngine.State.REPLAYING) {
@@ -1140,13 +1153,13 @@ class LoopAudioSink(
     private fun pumpBody() {
         if (released || disabled) return
         if (engine.state != LoopPcmEngine.State.REPLAYING) {
-            pendingReplay = null
+            dropPendingReplaySafely()
             return
         }
         var guard = 0
         while (guard++ < MAX_CHUNKS_PER_PUMP) {
             if (engine.state != LoopPcmEngine.State.REPLAYING) {
-                pendingReplay = null
+                dropPendingReplaySafely()
                 return
             }
             val pending = pendingReplay
@@ -1162,6 +1175,39 @@ class LoopAudioSink(
             bb.flip()
             pendingReplay = PendingReplay(chunk, bb, chunk.ptsUs)
         }
+    }
+
+    /**
+     * 放弃重放前，让 delegate 释放它可能仍持有的输入 ByteBuffer。
+     *
+     * DefaultAudioSink 的契约：上次 handleBuffer 没吃完的实例必须继续传同一个，直到吃完；
+     * 否则 Assertions.checkArgument(inputBuffer == buffer) 直接抛 IllegalArgumentException
+     * （真机表现为 ExoPlaybackException / ERROR_CODE_FAILED_RUNTIME_CHECK，00032）。
+     * 唯一能合法「换 buffer」的入口就是 delegate.flush()：它清掉 inputBuffer 并重置
+     * startMediaTimeUs。flush 后要把播放意图还回去（sinkPlaying），否则直通数据只进不出。
+     */
+    private fun releaseDelegateForReplayRecovery() {
+        pendingInput = null
+        lastDelegatePtsUs = Long.MIN_VALUE
+        lastDelegateMediaPtsUs = Long.MIN_VALUE
+        lastInputPtsUs = Long.MIN_VALUE
+        try {
+            super.flush()
+        } catch (_: Throwable) {
+        }
+        if (sinkPlaying) {
+            try {
+                super.play()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 丢弃 pendingReplay 前先安全释放 delegate 持有权；没有 pending 时是 no-op。 */
+    private fun dropPendingReplaySafely() {
+        if (pendingReplay == null) return
+        pendingReplay = null
+        releaseDelegateForReplayRecovery()
     }
 
     /** @return true = 这个 chunk 已全部喂给 delegate。 */
@@ -1183,7 +1229,7 @@ class LoopAudioSink(
             } catch (_: Throwable) {
             }
             engine.onReplayTimestampBackward()
-            pendingReplay = null
+            dropPendingReplaySafely()
             return false
         }
         try {
@@ -1195,7 +1241,8 @@ class LoopAudioSink(
             } catch (_: Throwable) {
             }
             engine.onReplayFailure()
-            pendingReplay = null
+            // 写异常时 delegate 也可能仍持有这个 ByteBuffer：先 flush 释放再直通。
+            dropPendingReplaySafely()
             // 不把重放写异常抛给 renderer：退出重放后让下一段源输入继续，
             // 避免一次坏 PTS 把整个音频 renderer 打死。
             return false
@@ -1214,20 +1261,27 @@ class LoopAudioSink(
                 val now = System.nanoTime()
                 if (stuckReplaySinceNanos == 0L) stuckReplaySinceNanos = now
                 stuckReplayAttempts += 1
-                if (stuckReplayAttempts >= MAX_STUCK_REPLAY_WRITES ||
-                    now - stuckReplaySinceNanos >= STUCK_REPLAY_TIMEOUT_NANOS
+                if (stuckReplayAttempts >= maxStuckReplayWrites ||
+                    now - stuckReplaySinceNanos >= stuckReplayTimeoutNanos
                 ) {
                     try {
                         Log.w(
                             "LoopPerf",
-                            "replay stuck recovery attempts=" + stuckReplayAttempts +
+                            "replay stalled recovery attempts=" + stuckReplayAttempts +
+                                " stalledMs=" + ((now - stuckReplaySinceNanos) / 1_000_000L) +
                                 " ptsUs=" + pending.ptsUs +
                                 " remaining=" + bb.remaining() +
+                                " sinkPlaying=" + sinkPlaying +
+                                " delegatePending=" + runCatching { super.hasPendingData() }.getOrNull() +
                                 " " + engine.debugStateString(),
                         )
                     } catch (_: Throwable) {
                     }
+                    // 1) 引擎退出重放并请求降级 seek（主机会回到本轮起点重新捕获）；
+                    // 2) delegate 可能仍持有这个只喂了一部分的 ByteBuffer，必须先 flush 释放，
+                    //    否则下一段源输入会撞 DefaultAudioSink 的 inputBuffer 断言（真机 00032 崩溃）。
                     engine.onReplayStuck()
+                    releaseDelegateForReplayRecovery()
                     pendingReplay = null
                     stuckReplayAttempts = 0
                     stuckReplaySinceNanos = 0L
@@ -1327,11 +1381,21 @@ class LoopAudioSink(
         /** 输入 PTS 跳变超过 0.5s 视为 seek/discontinuity。 */
         const val INPUT_PTS_JUMP_US: Long = 500_000L
 
-        /** pendingReplay 连续零消费多少轮后判定卡死。 */
-        const val MAX_STUCK_REPLAY_WRITES: Int = 20
+        /**
+         * pendingReplay 零消费的兜底调用次数上限（防御性，正常由墙钟触顶）。
+         *
+         * 00032 真机：旧值 20 在 ~200Hz 泵下只要几十~100ms 就触发，等于把正常背压当卡死。
+         */
+        const val MAX_STUCK_REPLAY_WRITES: Int = 1_500
 
-        /** pendingReplay 零消费持续多久后判定卡死。 */
-        const val STUCK_REPLAY_TIMEOUT_NANOS: Long = 200_000_000L
+        /**
+         * pendingReplay 零消费持续多久判定为真卡死（按墙钟）。
+         *
+         * 250ms：远大于一次 10ms 块在 AudioTrack（320ms 缓冲）里腾出空间的正常背压，
+         * 又足够短，用户最多听 250ms 空隙就能进入「flush delegate -> 直通 + 降级 seek」恢复。
+         * 旧实现是「20 次调用 OR 200ms」：~200Hz 泵下 20 次只要 ~40ms，正常背压也会被误判。
+         */
+        const val STUCK_REPLAY_TIMEOUT_NANOS: Long = 250_000_000L
 
         /** LoopPerf 诊断日志间隔。 */
         const val PERF_LOG_INTERVAL_NANOS = 1_000_000_000L

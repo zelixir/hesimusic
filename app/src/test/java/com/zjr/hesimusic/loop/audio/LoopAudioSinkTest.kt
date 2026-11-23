@@ -1193,9 +1193,19 @@ class LoopAudioSinkTest {
         sink.playToEndOfStream()
         assertTrue(controller.isReplaying)
 
+        // 00032：短背压（25 次零消费，仍远小于墙钟阈值）不得放弃重放。
         repeat(25) { sink.isEnded() }
+        assertTrue("短背压不得退出 REPLAYING", controller.isReplaying)
+        assertEquals("短背压不得记自愈", 0L, controller.engine.replaySelfHealCount)
 
-        assertFalse("零消费必须自愈退出 REPLAYING", controller.isReplaying)
+        // 真卡死：把墙钟阈值缩到 1ms，泵几次即自愈（不冻结）。
+        sink.stuckReplayTimeoutNanos = 1_000_000L
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (controller.isReplaying && System.currentTimeMillis() < deadline) {
+            sink.isEnded()
+            Thread.sleep(2L)
+        }
+        assertFalse("墙钟超时必须自愈退出 REPLAYING", controller.isReplaying)
         assertTrue("应记一次自愈", controller.engine.replaySelfHealCount >= 1L)
 
         // 恢复 delegate 后必须还能继续输出
