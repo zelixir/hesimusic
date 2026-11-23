@@ -2,6 +2,7 @@ package com.zjr.hesimusic.loop.audio
 
 import com.zjr.hesimusic.loop.LoopWindow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -90,6 +91,73 @@ class LoopReplayStallRecoveryTest {
             fake.feeds.sumOf { it.frames } > before,
         )
         assertEquals(LoopPcmEngine.State.REPLAYING, controller.engine.state)
+    }
+
+    /**
+     * 00032 残留（预填期间）：预填线程 seedRingRange 可以把引擎从 CAPTURING 切到 REPLAYING，
+     * 而音频线程此刻**仍持有**一段没喂完的源输入（pendingInput，delegate 手里是源 buffer）。
+     * 如果位置查询触发的 pump 直接把重放 chunk 交给 delegate，就会撞
+     * DefaultAudioSink.inputBuffer 断言（真机 writeFail=1）。本测试锁住修复：
+     * 源输入吃完之前绝不写重放。
+     */
+    @Test
+    fun `prefill switching to replay while a source buffer is pending must not violate the delegate contract`() {
+        val controller = LoopAudioController()
+        controller.preallocDispatcher = { it.run() }
+        controller.degradeDispatcher = { it.run() }
+        val fake = FakeAudioSink()
+        fake.strictInputBufferContract = true
+        val sink = LoopAudioSink(controller, fake)
+        sink.configure(PcmTestSupport.format(), 4096, null)
+        sink.play()
+        controller.window = window(0, 100)
+
+        // delegate 每次只吃 4 帧：源输入留在 pendingInput，delegate 仍持有该 buffer。
+        fake.maxFramesPerCall = 4
+        val src = PcmTestSupport.pcm16Buffer(0, 20)
+        assertFalse("源输入应只被部分消费", sink.handleBuffer(src, 0L, 1))
+        assertTrue("delegate 应持有未喂完的源 buffer", fake.hasHeldInputBuffer)
+        val flushesBefore = fake.flushCalls
+
+        // 预填线程补齐前缀（已捕获 [0,20)，从 20 追加到 100）-> 引擎按当前相位切到
+        // REPLAYING（此时源输入仍是 pending）。
+        val seeded = controller.seedRingRange(
+            window = window(0, 100),
+            startFrame = 20L,
+            pcm16 = PcmTestSupport.bytesOf(PcmTestSupport.pcm16Buffer(20, 80)),
+            sampleRate = 1000,
+            channels = 1,
+        )
+        assertTrue("预填应安装，status=" + seeded.status, seeded.isInstalled)
+        assertEquals(
+            "预填完成后应按输入 PTS 相位进入重放",
+            LoopPcmEngine.State.REPLAYING,
+            controller.engine.state,
+        )
+
+        // 位置查询会 pump：此时 delegate 仍持有源 buffer，不得写重放 chunk。
+        sink.getCurrentPositionUs(false)
+        assertEquals(
+            "不得因 inputBuffer 断言触发重放写失败",
+            0L,
+            controller.engine.replayFailureCount,
+        )
+        assertEquals("不应需要 flush 恢复", flushesBefore, fake.flushCalls)
+
+        // renderer 继续重传同一个源 buffer 直到吃完；之后重放才能开始写。
+        var guard = 0
+        while (guard++ < 100 && fake.hasHeldInputBuffer) {
+            sink.handleBuffer(src, 0L, 1)
+        }
+        assertFalse("源输入应已吃完", fake.hasHeldInputBuffer)
+        fake.maxFramesPerCall = Int.MAX_VALUE
+        val before = fake.feeds.sumOf { it.frames }
+        sink.getCurrentPositionUs(false)
+        assertTrue(
+            "源输入吃完后重放应继续输出",
+            fake.feeds.sumOf { it.frames } > before,
+        )
+        assertEquals(0L, controller.engine.replayFailureCount)
     }
 
     @Test

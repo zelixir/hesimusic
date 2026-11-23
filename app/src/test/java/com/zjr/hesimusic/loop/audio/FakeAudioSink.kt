@@ -62,6 +62,9 @@ class FakeAudioSink : AudioSink {
     var strictInputBufferContract: Boolean = false
     private var ownedInputBuffer: java.nio.ByteBuffer? = null
 
+    /** 测试断言：delegate 当前是否仍持有一个没吃完的输入 buffer。 */
+    internal val hasHeldInputBuffer: Boolean get() = ownedInputBuffer != null
+
     private var listener: AudioSink.Listener? = null
     private var playbackParameters: PlaybackParameters = PlaybackParameters.DEFAULT
     private var skipSilence: Boolean = false

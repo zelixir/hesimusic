@@ -238,7 +238,9 @@ class LoopAudioSink(
             if (pending.buffer === buffer) {
                 return continuePendingInput(buffer)
             }
-            pendingInput = null
+            // 正常不会发生（renderer 必须重传同一个 buffer）。真发生了说明 delegate
+            // 还持有旧 buffer：先 flush 释放，避免下一笔 handleBuffer 撞断言。
+            dropPendingInputSafely()
         }
 
         val frames = buffer.remaining() / bytesPerFrame
@@ -1156,6 +1158,12 @@ class LoopAudioSink(
             dropPendingReplaySafely()
             return
         }
+        // 00032 残留：预填线程（seedRingRange）可以在音频线程还**持有**一段源输入
+        // （pendingInput，delegate 没吃完）时把引擎切到 REPLAYING。此时若 pump 把重放
+        // chunk 写进 delegate，DefaultAudioSink 会因 inputBuffer 不是同一个而抛
+        // IllegalArgumentException（真机 writeFail=1）。源输入必须先在
+        // continuePendingInput 里吃完，之后才允许写重放。
+        if (pendingInput != null || pendingSeam != null) return
         var guard = 0
         while (guard++ < MAX_CHUNKS_PER_PUMP) {
             if (engine.state != LoopPcmEngine.State.REPLAYING) {
@@ -1207,6 +1215,13 @@ class LoopAudioSink(
     private fun dropPendingReplaySafely() {
         if (pendingReplay == null) return
         pendingReplay = null
+        releaseDelegateForReplayRecovery()
+    }
+
+    /** 丢弃未喂完的源输入前先让 delegate 释放它；没有 pending 时是 no-op。 */
+    private fun dropPendingInputSafely() {
+        if (pendingInput == null) return
+        pendingInput = null
         releaseDelegateForReplayRecovery()
     }
 
