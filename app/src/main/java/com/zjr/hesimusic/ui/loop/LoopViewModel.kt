@@ -811,14 +811,14 @@ class LoopViewModel @Inject constructor(
         }
         deferredPrefillWindow = null
 
-        // issue 00032:预填范围由 LoopPagePrefillPolicy 决定(纯函数,可单测)。
-        // - FULL+A>0:整窗预填(有前奏时间可等),ring 在 B 前完整 → REPLAYING 可无限 A↔B;
-        // - 其余模式/超限窗口:12s 前缀,先保证首声;超限会明确标记给 UI。
+        // issue 00032/00035:预填范围由 LoopPagePrefillPolicy 决定(纯函数,可单测)。
+        // - FULL/LOOP_ONLY/SEAM:整窗预填,ring 在 B 前/追播中填满 → REPLAYING 可无限 A↔B;
+        //   只填 12s 前缀会在每次过 B 时重复开头 12s 再 coverage-resume(SEAM 真机复现);
+        // - FREE 或超限窗口:12s 前缀,先保证首声;超限会明确标记给 UI。
         // seederWindow 只影响“解多少”,seed 仍写进完整 A/B 窗口的 ring(起点都是 A,帧号对齐)。
-        // 只有「长窗口 + FULL+A>0」才需要探测格式做整窗字节判定;其余模式在 policy 里
-        // 走前缀分支,不必为主线程增加一次 MediaExtractor 探测。
-        val needsFormat = current.mode == LoopPageMode.FULL &&
-            current.aMs > 0L &&
+        // 非 FREE 的长窗口都要探测格式做整窗字节判定(SEAM/LOOP_ONLY 也需要整窗);
+        // probedFormatFor 按歌曲缓存,同一首歌只探测一次。
+        val needsFormat = current.mode != LoopPageMode.FREE &&
             window.lengthUs / 1_000L > LoopPagePrefillPolicy.LONG_WINDOW_MS
         val format = if (needsFormat) probedFormatFor(song) else null
         val plan = LoopPagePrefillPolicy.plan(
@@ -830,7 +830,7 @@ class LoopViewModel @Inject constructor(
         val seederWindow = plan.window
         val prefixOnly = plan.prefixOnly
         val totalMs = (seederWindow.lengthUs / 1000L).coerceAtLeast(0L)
-        _prefillLimitReason.value = plan.reason.wire.takeIf { plan.reason.isFullPreludeLimit }
+        _prefillLimitReason.value = plan.reason.wire.takeIf { plan.reason.needsExplicitWarning }
         Log.i(
             TAG,
             "ring prefill plan window=" + (window.lengthUs / 1_000_000L) + "s" +
@@ -866,7 +866,7 @@ class LoopViewModel @Inject constructor(
                 val seeder = RingChunkedSeeder(PREFILL_CHUNK_MS)
                 val result = withContext(Dispatchers.Default) {
                     seeder.run(
-                        // 只解前缀;但 seed 写完整窗口的 ring。
+                        // 解 seederWindow(整窗或 12s 前缀);seed 仍写完整 A/B 窗口的 ring。
                         window = seederWindow,
                         // 播放捕获/上一轮预填可能已覆盖前缀:从它之后继续追加。
                         startFrame = previewPlayer.ringCoveredFrames,

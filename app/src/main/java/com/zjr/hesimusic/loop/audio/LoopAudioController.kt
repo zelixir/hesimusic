@@ -557,6 +557,14 @@ class LoopAudioController @Inject constructor() {
     internal val isTapActive: Boolean
         get() = synchronized(tapLock) { tapOut != null }
 
+    /** tap 目标文件（诊断：/debug/preview 用来确认预览实例是否真的挂上了）。 */
+    internal val tapFilePath: String?
+        get() = synchronized(tapLock) { tapFile?.absolutePath }
+
+    /** 当前 tap 段已写字节数（诊断：应随播放增长）。 */
+    internal val tapBytesWritten: Long
+        get() = synchronized(tapLock) { tapDataBytes }
+
     internal val tapFailedForTest: Boolean
         get() = synchronized(tapLock) { tapFailed }
 

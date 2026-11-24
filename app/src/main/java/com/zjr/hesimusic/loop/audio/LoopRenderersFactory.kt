@@ -16,6 +16,8 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 class LoopRenderersFactory(
     context: Context,
     private val controller: LoopAudioController,
+    /** sink 创建回调(issue 00035):登记到 AudioSinkRegistry,泄漏时可被兜底 release。 */
+    private val onAudioSinkCreated: ((AudioSink) -> Unit)? = null,
 ) : DefaultRenderersFactory(context) {
 
     override fun buildAudioSink(
@@ -27,6 +29,8 @@ class LoopRenderersFactory(
             .setEnableFloatOutput(floatOutput)
             .setEnableAudioTrackPlaybackParams(playbackParams)
             .build()
-        return LoopAudioSink(controller, delegate)
+        val sink = LoopAudioSink(controller, delegate)
+        onAudioSinkCreated?.invoke(sink)
+        return sink
     }
 }

@@ -9,13 +9,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * issue 00032:FULL+A>0 的整窗预填决策。
+ * issue 00032 / 00035:整窗预填决策。
  *
  * 判据:
- * - FULL+A>0 且整窗在引擎上限内(<=300s 且 <=64MB)→ 整窗(否则 ring 只覆盖 12s,
- *   到 B 播完就 coverage-resume 到 A+12s,循环断掉);
- * - 超限 → 12s 前缀,并给出可被 UI 识别的 reason(不能静默降级);
- * - 其它模式(LOOP_ONLY/SEAM/FREE、FULL+A=0)行为不变:>30s 仍只填 12s 前缀。
+ * - 任何会循环 [A,B) 的模式(FULL / LOOP_ONLY / SEAM)在整窗 <=300s 且 <=64MB 时
+ *   都必须整窗预填;只填 12s 前缀时,越过 B 播完开头 12s 就会 coverage-resume 到
+ *   A+12s(每次过 B 重复开头一段)——SEAM 接缝检查真机复现;
+ * - FREE 不环回,仍只填 12s 前缀;
+ * - 超限或格式未知 → 12s 前缀,并给出可被 UI 识别的 reason(不能静默降级)。
  */
 class LoopPagePrefillPolicyTest {
 
@@ -29,24 +30,68 @@ class LoopPagePrefillPolicyTest {
         channels: Int = 2,
     ) = LoopPagePrefillPolicy.plan(w, mode, sampleRate, channels)
 
+    /** 整窗计划:窗口不变,且按片长能覆盖完整 [A,B)(不是只覆盖开头)。 */
+    private fun assertFullCoverage(w: LoopWindow, p: LoopPagePrefillPolicy.Plan) {
+        assertFalse("必须整窗,不能只填前缀", p.prefixOnly)
+        assertEquals("seed 窗口必须等于完整 A/B 窗口", w, p.window)
+        val coveredMs = LoopPagePrefillPolicy.chunkCount(p).toLong() *
+            com.zjr.hesimusic.loop.analysis.RingChunkedSeeder.DEFAULT_CHUNK_MS
+        assertTrue(
+            "分片必须覆盖完整窗口: covered=" + coveredMs + "ms length=" + (w.lengthUs / 1000) + "ms",
+            coveredMs >= w.lengthUs / 1000L,
+        )
+    }
+
     @Test
     fun unpreparedPlayerDefersPrefillUntilPlaybackStarts() {
         assertTrue("未 prepare 必须先起播", LoopPagePrefillPolicy.shouldDeferStart(isPlayerPrepared = false))
         assertFalse("已 prepare 不应推迟", LoopPagePrefillPolicy.shouldDeferStart(isPlayerPrepared = true))
     }
 
-    // ---------------------------------------------------------------- 旧行为(非 FULL)
+    // ---------------------------------------------------------------- 所有循环模式都要整窗
 
     @Test
-    fun longLoopOnlyWindowStillOnlyFillsTwelveSecondPrefix() {
+    fun longLoopOnlyWindowFillsWholeWindowWhenItFits() {
+        // 269s@44.1k/2ch = 47.5MB < 64MB:仅循环段也必须整窗,否则每次过 B 重复开头 12s。
         val w = window(269_000L)
         val p = plan(w)
-        assertEquals(30_000_000L, p.window.loopStartUs)
-        assertEquals(42_000_000L, p.window.loopEndUs)
-        assertEquals(12_000L, p.window.lengthUs / 1000L)
+        assertFullCoverage(w, p)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_FITS, p.reason)
+        assertEquals("269s 整窗 -> ceil(269000/2000) = 135 片", 135, LoopPagePrefillPolicy.chunkCount(p))
+    }
+
+    @Test
+    fun seamCheckFillsWholeWindowWhenItFits() {
+        // 真机 41017 候选#3:A=12.748s,B=270.640s -> 257.892s@44.1k/2ch ≈ 45.5MB。
+        // 旧策略只填 12s(chunks=6),12.04s 后 degrade targetUs=A+12000 = 重复开头再跳;
+        // 接缝检查必须覆盖整窗才能跨 B 后继续 A↔B。
+        val w = LoopWindow(41_017L, 12_748_000L, 270_640_000L)
+        val p = plan(w, mode = LoopPageMode.SEAM)
+        assertFullCoverage(w, p)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_FITS, p.reason)
+        assertEquals("ceil(257892/2000) = 129 片", 129, LoopPagePrefillPolicy.chunkCount(p))
+        assertFalse("整窗可用时不得给用户超限提示", p.reason.needsExplicitWarning)
+    }
+
+    @Test
+    fun fullWithoutPreludeAlsoFillsWholeWindow() {
+        // A=0 时 ring 仍从 A 开始;只填前缀同样会在 B 后重复开头 12s。
+        val w = LoopWindow(7L, 0L, 238_000_000L)
+        val p = plan(w, mode = LoopPageMode.FULL)
+        assertFullCoverage(w, p)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_FITS, p.reason)
+    }
+
+    @Test
+    fun freeModeNeverPrefillsWholeFile() {
+        // 自由模式整曲直通,不环回,不需要整窗。
+        val w = window(238_000L)
+        val p = plan(w, mode = LoopPageMode.FREE)
         assertTrue(p.prefixOnly)
+        assertEquals(12_000L, p.window.lengthUs / 1000L)
         assertEquals(LoopPagePrefillPolicy.Reason.PREFIX_ONLY, p.reason)
-        assertEquals("269s 前缀 12s -> 6 片", 6, LoopPagePrefillPolicy.chunkCount(p))
+        assertEquals(6, LoopPagePrefillPolicy.chunkCount(p))
+        assertFalse("FREE 的前缀是正常路径,不是超限降级", p.reason.needsExplicitWarning)
     }
 
     @Test
@@ -69,74 +114,69 @@ class LoopPagePrefillPolicyTest {
     }
 
     @Test
-    fun justOverThirtySecondsStillPrefixesTwelveSeconds() {
+    fun justOverThirtySecondsFillsWholeWindow() {
         val w = window(31_000L)
         val p = plan(w)
-        assertEquals(12_000L, p.window.lengthUs / 1000L)
-        assertTrue(p.prefixOnly)
-        assertEquals(LoopPagePrefillPolicy.Reason.PREFIX_ONLY, p.reason)
-        assertEquals(6, LoopPagePrefillPolicy.chunkCount(p))
+        assertFullCoverage(w, p)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_FITS, p.reason)
+        assertEquals("ceil(31000/2000) = 16 片", 16, LoopPagePrefillPolicy.chunkCount(p))
     }
 
-    @Test
-    fun fullWithoutPreludeKeepsPrefixBehaviour() {
-        // A=0:FULL 等同仅循环段,从 A 起播;整窗预填只会拖慢首声,保持 12s 前缀。
-        val w = LoopWindow(7L, 0L, 238_000_000L)
-        val p = plan(w, mode = LoopPageMode.FULL)
-        assertTrue(p.prefixOnly)
-        assertEquals(LoopPagePrefillPolicy.Reason.PREFIX_ONLY, p.reason)
-    }
-
-    @Test
-    fun seamAndFreeKeepPrefixBehaviour() {
-        val w = window(238_000L)
-        assertTrue(plan(w, mode = LoopPageMode.SEAM).prefixOnly)
-        assertTrue(plan(w, mode = LoopPageMode.FREE).prefixOnly)
-    }
-
-    // ---------------------------------------------------------------- 00032:整窗
+    // ---------------------------------------------------------------- 超限:前缀 + 明确标记
 
     @Test
     fun fullWithPreludeAndFittingWindowFillsWholeWindow() {
         // 真机 41126:A=23.301s,B=261.457s -> 238s@44.1k/2ch = 42MB < 64MB。
         val w = LoopWindow(7L, 23_301_000L, 261_457_000L)
         val p = plan(w, mode = LoopPageMode.FULL)
-        assertEquals(w, p.window)
-        assertFalse("必须整窗,否则 B 点只能播 12s 前缀", p.prefixOnly)
-        assertEquals(LoopPagePrefillPolicy.Reason.FULL_PRELUDE_FITS, p.reason)
-        assertFalse(p.reason.isFullPreludeLimit)
+        assertFullCoverage(w, p)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_FITS, p.reason)
+        assertFalse(p.reason.needsExplicitWarning)
         // 238.156s 整窗 -> ceil(238156/2000) = 120 片
         assertEquals(120, LoopPagePrefillPolicy.chunkCount(p))
     }
 
     @Test
-    fun fullWithPreludeOverThreeHundredSecondsFallsBackToPrefixWithMarker() {
+    fun overThreeHundredSecondsFallsBackToPrefixWithMarker() {
         val w = window(301_000L, startMs = 10_000L)
         val p = plan(w, mode = LoopPageMode.FULL)
         assertTrue(p.prefixOnly)
         assertEquals(12_000L, p.window.lengthUs / 1000L)
-        assertEquals(LoopPagePrefillPolicy.Reason.FULL_PRELUDE_TOO_LONG, p.reason)
-        assertTrue("UI 必须能识别这是超限降级", p.reason.isFullPreludeLimit)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_TOO_LONG, p.reason)
+        assertTrue("UI 必须能识别这是超限降级", p.reason.isWindowLimit)
+        assertTrue(p.reason.needsExplicitWarning)
         assertNotEquals("不能静默用整窗", w, p.window)
     }
 
     @Test
-    fun fullWithPreludeOverRingBytesFallsBackToPrefixWithMarker() {
+    fun seamOverLimitAlsoFallsBackWithExplicitMarker() {
+        // 接缝检查超限时同样必须明确提示,不能静默只填 12s。
+        val w = window(301_000L, startMs = 10_000L)
+        val p = plan(w, mode = LoopPageMode.SEAM)
+        assertTrue(p.prefixOnly)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_TOO_LONG, p.reason)
+        assertTrue(p.reason.needsExplicitWarning)
+    }
+
+    @Test
+    fun overRingBytesFallsBackToPrefixWithMarker() {
         // 200s@48k/8ch = 153.6MB > 64MB(时长仍在 300s 内,专测 ring 字节 gate)。
         val w = window(200_000L, startMs = 10_000L)
         val p = plan(w, mode = LoopPageMode.FULL, sampleRate = 48_000, channels = 8)
         assertTrue(p.prefixOnly)
-        assertEquals(LoopPagePrefillPolicy.Reason.FULL_PRELUDE_RING_TOO_LARGE, p.reason)
-        assertTrue(p.reason.isFullPreludeLimit)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_RING_TOO_LARGE, p.reason)
+        assertTrue(p.reason.isWindowLimit)
+        assertTrue(p.reason.needsExplicitWarning)
     }
 
     @Test
-    fun unknownFormatCannotClaimFullWindow() {
+    fun unknownFormatCannotClaimFullWindowButMustWarn() {
         val w = LoopWindow(7L, 23_301_000L, 261_457_000L)
-        val p = plan(w, mode = LoopPageMode.FULL, sampleRate = 0, channels = 0)
+        val p = plan(w, mode = LoopPageMode.SEAM, sampleRate = 0, channels = 0)
         assertTrue("探测不到格式不敢整窗", p.prefixOnly)
         assertEquals(LoopPagePrefillPolicy.Reason.FORMAT_UNKNOWN, p.reason)
-        assertFalse(p.reason.isFullPreludeLimit)
+        assertFalse(p.reason.isWindowLimit)
+        assertTrue("格式未知同样只能单次回绕,必须提示用户", p.reason.needsExplicitWarning)
     }
 
     @Test
@@ -144,12 +184,12 @@ class LoopPagePrefillPolicyTest {
         val w = window(300_000L, startMs = 1_000L)
         val p = plan(w, mode = LoopPageMode.FULL)
         assertFalse("300s 正好在 MAX_LOOP_DURATION_US 内", p.prefixOnly)
-        assertEquals(LoopPagePrefillPolicy.Reason.FULL_PRELUDE_FITS, p.reason)
+        assertEquals(LoopPagePrefillPolicy.Reason.WINDOW_FITS, p.reason)
     }
 
     @Test
     fun overRingBytesAtFortyEightKiloTwoChannels() {
-        // 300s@48k/2ch = 57.6MB 仍 < 64MB;350s 超时长,先命中 too-long。
+        // 300s@48k/2ch = 57.6MB 仍 < 64MB。
         val fits = window(300_000L, startMs = 1_000L)
         assertFalse(plan(fits, mode = LoopPageMode.FULL, sampleRate = 48_000, channels = 2).prefixOnly)
     }

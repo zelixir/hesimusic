@@ -549,7 +549,6 @@ private fun ResultContent(
     val prefill = state.prefill
     val firstBlockLoading = prefill is PrefillState.FirstBlockLoading
     val ringPreparing = prefill is PrefillState.InProgress || firstBlockLoading
-    val prefixReady = prefillPrefixReady(prefill)
     val prefillLabel = prefillProgressLabel(prefill)
 
     // 弱提示:SOURCE 首块超过 300ms、M3′ 预填超过 1.5s 才显示;就绪立即隐藏。
@@ -733,13 +732,8 @@ private fun ResultContent(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (!state.sourceMode && mode == LoopPageMode.SEAM && !prefixReady && !ringPreparing) {
-            Text(
-                "环缓冲前缀尚未就绪:请先完整试听一轮「完整循环」或「仅循环段」,接缝检查才能无缝环回",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
+        // issue 00035:接缝检查现在和其他循环模式一样**自己整窗预填**,不再要求用户先试听
+        // 「完整循环/仅循环段」把 ring 填满;准备进度由上面的 prefillLabel 统一展示。
         if (loopTooLong) {
             Text(
                 "循环段超过 300 秒,引擎会降级为整曲播放(不会环回)",
@@ -748,9 +742,10 @@ private fun ResultContent(
             )
         }
         if (prefillLimitReason != null && !loopTooLong) {
-            // issue 00032:整窗预填超限(时长或 ring 字节)—— 明确告诉用户循环不会一直持续。
+            // issue 00032/00035:整窗预填超限(时长/ring 字节,或格式未知)—— 明确告诉用户
+            // ring 只会覆盖开头一段,越过 B 会重复开头再跳走,不是静默降级。
             Text(
-                "完整循环的整窗预填超出引擎环缓冲上限:只能单次回绕,不会持续 A↔B;建议缩短循环段",
+                "整窗预填不可用(超出引擎环缓冲上限或格式未知):只能单次回绕,不会持续 A↔B;建议缩短循环段",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )

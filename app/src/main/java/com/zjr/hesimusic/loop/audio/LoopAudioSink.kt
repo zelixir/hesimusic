@@ -35,7 +35,7 @@ import java.nio.ByteOrder
 class LoopAudioSink(
     private val controller: LoopAudioController,
     delegate: AudioSink,
-) : ForwardingAudioSink(delegate) {
+) : ForwardingAudioSink(delegate), com.zjr.hesimusic.loop.audio.DebugAudioSink {
 
     private val engine: LoopPcmEngine
         get() = controller.engine
@@ -48,6 +48,9 @@ class LoopAudioSink(
 
     @Volatile
     private var bytesPerFrame: Int = 0
+
+    /** issue 00035:该 sink 累计消费/写出的帧数(两路同时 >0 = 双路发声)。 */
+    private val totalWrittenFrames = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     private var pcmIsFloat: Boolean = false
@@ -199,6 +202,22 @@ class LoopAudioSink(
     }
 
     override fun handleBuffer(
+        buffer: ByteBuffer,
+        presentationTimeUs: Long,
+        encodedAccessUnitCount: Int,
+    ): Boolean {
+        val before = buffer.position()
+        val result = handleBufferInner(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val bytes = (buffer.position() - before).coerceAtLeast(0)
+        if (bytesPerFrame > 0 && bytes > 0) {
+            totalWrittenFrames.addAndGet(bytes.toLong() / bytesPerFrame)
+        }
+        return result
+    }
+
+    override fun debugWrittenFrames(): Long = totalWrittenFrames.get()
+
+    private fun handleBufferInner(
         buffer: ByteBuffer,
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
@@ -958,6 +977,8 @@ class LoopAudioSink(
     }
 
     override fun release() {
+        // 幂等:播放器释放后 AudioSinkRegistry 兜底还会再调一次,避免二次释放 delegate。
+        if (released) return
         sinkPlaying = false
         released = true
         disabled = true

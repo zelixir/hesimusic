@@ -30,6 +30,16 @@ object PreviewProbe {
     /** 是否有预览播放器在（页面打开且已 prepare）。 */
     fun attached(): Boolean = current != null
 
+    /**
+     * debug 取证:把 tap 直接挂到当前预览实例的 controller。
+     *
+     * @return 当前实例不存在时 false;存在时返回 sink 是否已打开(tapActive)
+     */
+    fun applyTap(file: java.io.File?): Boolean {
+        val player = current ?: return false
+        return player.applyDebugTap(file)
+    }
+
     fun snapshot(): Map<String, Any?>? {
         val player = current ?: return null
         if (Looper.myLooper() == Looper.getMainLooper()) return player.debugSnapshot()

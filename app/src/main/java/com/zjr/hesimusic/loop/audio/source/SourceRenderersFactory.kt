@@ -34,7 +34,7 @@ import java.nio.ByteBuffer
 class TapAudioSink(
     delegate: AudioSink,
     private val controller: LoopAudioController,
-) : ForwardingAudioSink(delegate) {
+) : ForwardingAudioSink(delegate), com.zjr.hesimusic.loop.audio.DebugAudioSink {
 
     private data class WrittenRange(
         val ptsUs: Long,
@@ -49,6 +49,8 @@ class TapAudioSink(
     private var seenFrames = 0L
     private var writtenFrames = 0L
     private var tapWasActive = false
+    @Volatile
+    private var released = false
 
     /** 输出侧不变量（00020）：真正交给 delegate 的帧数，按 controller 分桶累计（始终开启）。 */
     private val outputFrames = AudioOutputFrames.counterFor(controller)
@@ -197,7 +199,10 @@ class TapAudioSink(
             logD(
                 "tapDuty writtenFrames=" + writtenFrames +
                     " seenFrames=" + seenFrames +
-                    " calls=" + handledBuffers,
+                    " calls=" + handledBuffers +
+                    " tapActive=" + controller.isTapActive +
+                    " tapBytes=" + controller.tapBytesWritten +
+                    " ctrl=" + System.identityHashCode(controller),
             )
         }
         return consumed
@@ -232,6 +237,9 @@ class TapAudioSink(
     }
 
     override fun release() {
+        // 幂等:播放器释放后再由 AudioSinkRegistry 兜底 release 一次,不能把 delegate 二次释放。
+        if (released) return
+        released = true
         controller.onSinkRelease()
         super.release()
     }
@@ -246,6 +254,17 @@ class TapAudioSink(
         }
         val channels = if (format.channelCount > 0) format.channelCount else 2
         return maxOf(1, bitsPerSample / 8 * channels)
+    }
+
+    override fun debugWrittenFrames(): Long = outputFrames.get()
+
+    override fun debugTapActive(): Boolean = controller.isTapActive
+
+    override fun debugTapBytes(): Long = controller.tapBytesWritten
+
+    override fun applyDebugTap(file: java.io.File?): Boolean {
+        controller.setPcmTap(file)
+        return controller.isTapActive
     }
 
     private fun logD(message: String) {
@@ -273,6 +292,8 @@ class TapAudioSink(
 class SourceRenderersFactory(
     context: Context,
     private val controller: LoopAudioController,
+    /** sink 创建回调(issue 00035):登记到 AudioSinkRegistry,泄漏时可被兜底 release。 */
+    private val onAudioSinkCreated: ((AudioSink) -> Unit)? = null,
 ) : DefaultRenderersFactory(context) {
 
     override fun buildAudioSink(
@@ -284,6 +305,8 @@ class SourceRenderersFactory(
             .setEnableFloatOutput(false)
             .setEnableAudioTrackPlaybackParams(playbackParams)
             .build()
-        return TapAudioSink(delegate, controller)
+        val sink = TapAudioSink(delegate, controller)
+        onAudioSinkCreated?.invoke(sink)
+        return sink
     }
 }

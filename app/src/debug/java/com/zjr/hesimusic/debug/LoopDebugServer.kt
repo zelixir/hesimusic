@@ -523,6 +523,7 @@ object LoopDebugServer {
             method == "POST" && segments == listOf("debug", "source-mode") -> handleSourceModeToggle(body)
             method == "POST" && segments == listOf("debug", "preview-seek") -> handlePreviewSeek(body)
             method == "GET" && segments == listOf("debug", "preview") -> handlePreviewSnapshot()
+            method == "GET" && segments == listOf("debug", "sinks") -> handleDebugSinks()
             method == "GET" && segments == listOf("debug", "frame-gaps") -> handleFrameGaps(params)
             method == "POST" && segments == listOf("debug", "entry-sample") -> handleEntrySampleStart(body)
             method == "GET" && segments == listOf("debug", "entry-sample") -> handleEntrySampleSnapshot()
@@ -1926,6 +1927,26 @@ object LoopDebugServer {
         )
     }
 
+    /**
+     * GET /debug/sinks —— 退出页面后仍可读的泄漏诊断(issue 00035)。
+     *
+     * /debug/preview 在页面释放后会 detach(409),所以正式机上"退出后还有没有残留"
+     * 必须用这个进程级端点看:
+     * - activePreviewPlayers: 仍登记着的预览 player 数(正常 0)
+     * - activeAudioSinks: 仍登记着的音频 sink 数(正常 0)
+     * - players/sinks: 具体嫌疑项(id/owner/class)
+     */
+    private fun handleDebugSinks(): Map<String, Any?> = linkedMapOf(
+        "activePreviewPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.activeCount(),
+        "activeAudioSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.activeCount(),
+        "players" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.suspects(),
+        "sinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.suspects(),
+        // 逐 sink 的写入统计:两次轮询的 framesPerSec 同时 >0 = 双路在写(不依赖 dumpsys)。
+        "sinkStats" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.stats(),
+        "sweptPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.releasedBySweepCount(),
+        "sweptSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.releasedBySweepCount(),
+    )
+
     private suspend fun handleDebugTap(body: JSONObject?): Map<String, Any?> {
         val d = deps()
         // JSON null 时 optString 会返回字面量 "null",必须显式判 isNull。
@@ -1946,10 +1967,27 @@ object LoopDebugServer {
             resolved.parentFile?.mkdirs()
             resolved
         }
+        // 默认同时 tap 主播放 + 预览;做"只取预览、不混入主播放"的取证时传 main=false。
+        val tapMain = body?.optBoolean("main", true) ?: true
+        var previewAttached = false
+        var previewTapActive = false
+        var sinkTapTargets = 0
+        var sinkTapActive = 0
         try {
-            d.loopAudioController().setPcmTap(file)
+            if (tapMain) d.loopAudioController().setPcmTap(file)
             // 预览页用的是独立 controller，必须同步镜像，否则 SOURCE 路径写不到 PCM。
+            // setTap 还会记住当前文件：之后新建/重建的 SOURCE 播放器在 registerTap 时会自动补挂。
             com.zjr.hesimusic.loop.audio.source.LoopPreviewDebugBridge.setTap(file)
+            // 直接落到**当前**预览实例（bridge 的注册可能属于旧实例/尚未注册），
+            // 这样开 tap 后不需要 seek/重选候选，当前源立刻开始写。
+            previewAttached = com.zjr.hesimusic.ui.loop.PreviewProbe.attached()
+            previewTapActive = com.zjr.hesimusic.ui.loop.PreviewProbe.applyTap(file)
+            // 关键兜底(issue 00035):把 tap 直接设到**每一个**已注册 sink 自己的 controller。
+            // PreviewProbe 可能指向旧实例;而真正出声的 TapAudioSink 是另一个 controller,
+            // 只设 probe 会出现"sink 已注册但 tapBytes=0"。
+            val applied = com.zjr.hesimusic.loop.audio.AudioSinkRegistry.setDebugTap(file)
+            sinkTapTargets = applied[0]
+            sinkTapActive = applied[1]
         } catch (t: Throwable) {
             Log.e(TAG, "pcm tap setup failed", t)
             throw HttpError(500, "tap failed: ${t.message}")
@@ -1957,6 +1995,13 @@ object LoopDebugServer {
         return linkedMapOf(
             "tapping" to (file != null),
             "path" to file?.absolutePath,
+            "mainTapApplied" to tapMain,
+            "previewAttached" to previewAttached,
+            "previewTapActive" to previewTapActive,
+            "sinkTapTargets" to sinkTapTargets,
+            "sinkTapActive" to sinkTapActive,
+            "previewTapFile" to
+                com.zjr.hesimusic.loop.audio.source.LoopPreviewDebugBridge.currentTapFile()?.absolutePath,
         )
     }
 

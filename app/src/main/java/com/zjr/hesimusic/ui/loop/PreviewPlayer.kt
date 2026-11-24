@@ -24,6 +24,9 @@ import com.zjr.hesimusic.data.model.Song
 import com.zjr.hesimusic.loop.LoopPosition
 import com.zjr.hesimusic.loop.LoopWindow
 import com.zjr.hesimusic.loop.analysis.PcmDecoder
+import androidx.media3.exoplayer.PlayerMessage
+import androidx.media3.exoplayer.audio.AudioSink
+import com.zjr.hesimusic.loop.audio.AudioSinkRegistry
 import com.zjr.hesimusic.loop.audio.LoopAudioController
 import com.zjr.hesimusic.loop.audio.LoopPcmEngine
 import com.zjr.hesimusic.loop.audio.LoopRenderersFactory
@@ -129,6 +132,9 @@ class PreviewPlayer @Inject constructor(
     private var engineKind: EngineKind = EngineKind.M3
 
     private var player: ExoPlayer? = null
+
+    /** 当前播放器创建的 AudioSink(issue 00035:泄漏兜底 release 用)。 */
+    private var currentSink: AudioSink? = null
 
     /** SOURCE 路径当前持有的 MediaSource / timeline / 窗口。 */
     private var source: MediaSource? = null
@@ -729,6 +735,20 @@ class PreviewPlayer @Inject constructor(
     }
 
     /**
+     * debug 取证:把 tap 直接挂到**当前**预览 [controller],不依赖
+     * [com.zjr.hesimusic.loop.audio.source.LoopPreviewDebugBridge] 里可能属于旧实例的注册。
+     *
+     * 先开 tap 后建 SOURCE 时,bridge 的 registerTap 也会补发 currentTap;这里是
+     * "播放器早就建好、bridge 注册丢失/过期"时的兜底,保证当前源立刻开始写 PCM。
+     *
+     * @return tap 是否已经打开(格式已 configure 时 setPcmTap 会立即建文件)
+     */
+    fun applyDebugTap(file: java.io.File?): Boolean {
+        controller.setPcmTap(file)
+        return controller.isTapActive
+    }
+
+    /**
      * 预填目标窗口（与 [prepare] 使用同一套 sanitize/buildWindow 规则）。
      *
      * 纯函数、任意线程可调用；后台预填解码按它取 [LoopWindow] 的时间边界，
@@ -1100,6 +1120,29 @@ class PreviewPlayer @Inject constructor(
         AudioOutputGate.releasePreview(this)
         AudioOutputGate.unregisterPreview(this)
         releasePlayerOnly()
+        // 真正离开页面:先看还有没有未释放的实例/ sink(泄漏嫌疑),再兜底清扫。
+        val suspectPlayers = PreviewPlayerRegistry.activeCount()
+        val suspectSinks = AudioSinkRegistry.activeCount()
+        if (suspectPlayers > 0 || suspectSinks > 0) {
+            Log.e(
+                TAG,
+                "preview player leak detected players=" + suspectPlayers +
+                    " sinks=" + suspectSinks +
+                    " playerSuspects=" + PreviewPlayerRegistry.suspects() +
+                    " sinkSuspects=" + AudioSinkRegistry.suspects(),
+            )
+        }
+        val sweptPlayers = PreviewPlayerRegistry.releaseAllExcept(null)
+        val sweptSinks = AudioSinkRegistry.releaseAllExcept(null)
+        if (sweptPlayers > 0 || sweptSinks > 0) {
+            Log.w(
+                TAG,
+                "page left -> swept stale preview players=" + sweptPlayers +
+                    " sinks=" + sweptSinks,
+            )
+        }
+        // 连 tap 意图一起清掉,避免下一次进入页面自动开始写文件。
+        LoopPreviewDebugBridge.setTap(null)
         handler.removeCallbacks(ticker)
         controller.window = null
         controller.tapWindow = null
@@ -1119,19 +1162,77 @@ class PreviewPlayer @Inject constructor(
 
     // ------------------------------------------------------------------ 内部
 
+    /**
+     * 把 sink.flush()/reset() 派发到**播放线程**执行并等待(issue 00035)。
+     *
+     * media3 约定 AudioSink 的方法只能在播放线程调用;主线程直接调无法丢弃
+     * AudioTrack 未播缓冲,旧 track 仍会排空 1~2.5s。PlayerMessage 在播放线程回调,
+     * 这里最多等 [timeoutMs],超时也继续走 stop/release(不能卡住退页)。
+     */
+    private fun flushSinkOnPlaybackThread(
+        p: ExoPlayer,
+        sink: AudioSink,
+        timeoutMs: Long = 300L,
+    ) {
+        val latch = CountDownLatch(1)
+        try {
+            val message = p.createMessage(
+                object : PlayerMessage.Target {
+                    override fun handleMessage(messageType: Int, payload: Any?) {
+                        // pause 让 AudioTrack 立刻停;flush/reset 丢弃剩余缓冲。
+                        runCatching { sink.pause() }
+                        runCatching { sink.flush() }
+                        runCatching { sink.reset() }
+                        latch.countDown()
+                    }
+                },
+            )
+            // 不 setPosition:media3 默认立即投递;设成 currentPosition 可能"刚过就永远
+            // 不触发"(现场 300ms 超时,旧 track 照旧排空)。
+            message.setDeleteAfterDelivery(true)
+            message.send()
+            val done = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!done) {
+                Log.w(TAG, "flush sink on playback thread timeout=" + timeoutMs + "ms")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "flush sink on playback thread failed", t)
+        }
+    }
+
     private fun ensurePlayer(kind: EngineKind): ExoPlayer {
         player?.let { existing ->
             if (engineKind == kind) return existing
             releasePlayerOnly()
         }
+        // issue 00035:建新播放器前,先把进程内其它预览实例登记过的播放器清掉。
+        // 旧实例的 ViewModel/宿主可能已经丢失,AudioOutputGate 也没有它的 token;
+        // 这里按注册表兜底 stop+release,避免它变成"退出后还在写的第二条 AudioTrack"。
+        val swept = PreviewPlayerRegistry.releaseAllExcept(this)
+        if (swept > 0) {
+            Log.w(
+                TAG,
+                "preview player registry swept stale players=" + swept +
+                    " active=" + PreviewPlayerRegistry.activeCount(),
+            )
+        }
         val audioAttributes = AudioAttributes.Builder()
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .setUsage(C.USAGE_MEDIA)
             .build()
+        val onSinkCreated: (AudioSink) -> Unit = { sink ->
+            currentSink = sink
+            AudioSinkRegistry.register(this, sink) { runCatching { sink.release() } }
+            Log.i(
+                TAG,
+                "audio sink registered kind=" + kind +
+                    " activeSinks=" + AudioSinkRegistry.activeCount(),
+            )
+        }
         val renderersFactory = if (kind == EngineKind.SOURCE) {
-            SourceRenderersFactory(context, controller)
+            SourceRenderersFactory(context, controller, onSinkCreated)
         } else {
-            LoopRenderersFactory(context, controller)
+            LoopRenderersFactory(context, controller, onSinkCreated)
         }
         val builder = ExoPlayer.Builder(context)
             .setRenderersFactory(renderersFactory)
@@ -1149,6 +1250,28 @@ class PreviewPlayer @Inject constructor(
             Log.d(TAG, "source load control min=4000 max=12000 playback=1500 rebuffer=2500")
         }
         val p = builder.build()
+        val sinkForPlayer = currentSink
+        PreviewPlayerRegistry.register(this) {
+            // sink.flush/reset 必须在**播放线程**执行(media3 约定),主线程直接调不会
+            // 丢掉 AudioTrack 的未播缓冲,旧 track 仍会排空 1~2.5s。这里用 PlayerMessage
+            // 派发到播放线程并等它完成,再 stop/release。
+            sinkForPlayer?.let { sink -> flushSinkOnPlaybackThread(p, sink) }
+            PreviewReleasePlan.release(
+                stopPlayer = { p.stop() },
+                flushSink = null,
+                resetSink = null,
+                releasePlayer = {
+                    p.clearMediaItems()
+                    p.release()
+                },
+                releaseSink = sinkForPlayer?.let { { it.release() } },
+            )
+        }
+        Log.i(
+            TAG,
+            "preview player registered kind=" + kind +
+                " activePlayers=" + PreviewPlayerRegistry.activeCount(),
+        )
         if (kind == EngineKind.SOURCE) {
             p.addAnalyticsListener(object : AnalyticsListener {
                 override fun onPlaybackStateChanged(eventTime: EventTime, state: Int) {
@@ -1264,19 +1387,45 @@ class PreviewPlayer @Inject constructor(
 
     private fun releasePlayerOnly() {
         LoopPreviewDebugBridge.release()
+        // issue 00035:旧 controller 上残留的 tap 也必须关掉 —— 否则泄漏的 sink
+        // 会继续往同一个 wav 里写,和当前源混成一个文件,互相关结果不可信。
+        // 引擎切换时新源会在 registerTap 时用 bridge 记住的 currentTap 重新打开。
+        controller.setPcmTap(null)
         LoopSourcePauseGate.reset()
         LoopPlayheadProbe.reset()
         handler.removeCallbacks(ticker)
         val p = player
         player = null
+        val sink = currentSink
+        currentSink = null
+        val releaseStartMs = SystemClock.elapsedRealtime()
         if (p != null) {
-            try {
-                p.removeListener(listener)
-                p.release()
-            } catch (t: Throwable) {
-                Log.w(TAG, "release player failed", t)
-            }
+            runCatching { p.removeListener(listener) }
+            // issue 00035:sink.flush/reset 只能在播放线程做。先派发到播放线程并等它完成,
+            // 丢掉 AudioTrack 未播缓冲;再 stop/clear/release。否则旧 track 会排空 1~2.5s,
+            // 与新预览叠加。
+            sink?.let { flushSinkOnPlaybackThread(p, it) }
+            PreviewReleasePlan.release(
+                stopPlayer = { p.stop() },
+                flushSink = null,
+                resetSink = null,
+                releasePlayer = {
+                    p.clearMediaItems()
+                    p.release()
+                },
+                releaseSink = sink?.let { { it.release() } },
+            )
+        } else {
+            sink?.let { runCatching { it.release() } }
         }
+        AudioSinkRegistry.unregister(this)
+        PreviewPlayerRegistry.unregister(this)
+        Log.i(
+            TAG,
+            "preview player released activePlayers=" + PreviewPlayerRegistry.activeCount() +
+                " sweptTotal=" + PreviewPlayerRegistry.releasedBySweepCount() +
+                " tookMs=" + (SystemClock.elapsedRealtime() - releaseStartMs),
+        )
         source = null
         sourceTimeline = null
         sourceWindow = null
@@ -1564,6 +1713,10 @@ class PreviewPlayer @Inject constructor(
             // true = 当前处于循环区外自由试听(循环窗口不生效,位置=文件时间)。
             "outsideLoop" to _outsideLoop.value,
             "outputFrames" to AudioOutputFrames.totalFrames(controller),
+            // issue 00035:预览 SOURCE tap 诊断 —— 开 tap 后应看到 tapActive=true 且 tapBytes 增长。
+            "tapActive" to controller.isTapActive,
+            "tapFile" to controller.tapFilePath,
+            "tapBytes" to controller.tapBytesWritten,
             "sourceFirstBlockReady" to _sourceFirstBlockReady.value,
             "seekRequests" to seekRequests,
             "lastSeekRequestedMs" to lastSeekRequestedMs,
@@ -1576,6 +1729,13 @@ class PreviewPlayer @Inject constructor(
             "positionSampleAtMs" to _positionSample.value.atElapsedMs,
             // issue 00035:进程级出声权属主(MAIN/PREVIEW/null),取证时与两路帧数对账。
             "audioOutputOwner" to AudioOutputGate.owner?.name,
+            // issue 00035:进程内仍登记着的预览 player/sink 数;退出后非空 = 泄漏嫌疑。
+            "activePreviewPlayers" to PreviewPlayerRegistry.activeCount(),
+            "activeAudioSinks" to AudioSinkRegistry.activeCount(),
+            "leakSuspects" to linkedMapOf(
+                "players" to PreviewPlayerRegistry.suspects(),
+                "sinks" to AudioSinkRegistry.suspects(),
+            ),
             "lastSeekApplyLatencyMs" to if (lastSeekAppliedAtMs > 0L) {
                 (lastSeekAppliedAtMs - lastSeekRequestAtMs).coerceAtLeast(0L)
             } else {

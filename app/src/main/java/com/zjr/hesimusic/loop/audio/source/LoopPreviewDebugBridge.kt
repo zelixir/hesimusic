@@ -23,9 +23,29 @@ object LoopPreviewDebugBridge {
     var tapSink: ((java.io.File?) -> Unit)? = null
         private set
 
+    /**
+     * 当前 tap 目标(issue 00035)。
+     *
+     * 只登记 sink 不保存文件时,"先开 tap、后创建 SOURCE 播放器"(或引擎切换重建播放器)
+     * 会让新播放器的 sink 永远收不到 tap,文件一直是 0 字节 —— 现场取证就卡在这里。
+     * 这里保存意图,并在 [registerTap] 时补发。
+     */
+    @Volatile
+    private var currentTapFile: java.io.File? = null
+
+    /**
+     * 注册预览 SOURCE 的 tap 出口。
+     *
+     * **会立刻补发 [setTap] 之前设置的当前文件**:因此无论先开 tap 还是先建播放器,
+     * 下一次源创建/重建都会自动挂上,不需要 seek/重选候选来"碰运气"。
+     */
     fun registerTap(handler: ((java.io.File?) -> Unit)?) {
         tapSink = handler
+        handler?.invoke(currentTapFile)
     }
+
+    /** 当前 tap 目标(供 /debug/tap 响应/诊断读取)。 */
+    fun currentTapFile(): java.io.File? = currentTapFile
 
     /**
      * 00022/00023 真机计时探针：seek/起播请求时刻 → 首个 PCM buffer 进入 AudioSink 的耗时。
@@ -204,10 +224,16 @@ object LoopPreviewDebugBridge {
     val seekStages = SeekStages()
 
     fun setTap(file: java.io.File?) {
+        currentTapFile = file
         tapSink?.invoke(file)
     }
 
-    /** 切换引擎：一次性清空 seek/tap 回调，旧播放器句柄不可再被调用。 */
+    /**
+     * 切换引擎：清空 seek/tap **回调**,旧播放器句柄不可再被调用。
+     *
+     * 注意:不清 [currentTapFile] —— tap 是用户的取证意图,引擎切换/重建播放器后
+     * 新源在 [registerTap] 时会自动补挂(issue 00035)。
+     */
     fun release() {
         seekRequest = null
         tapSink = null
