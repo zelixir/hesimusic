@@ -98,6 +98,9 @@ object AudioOutputGate {
             if (previous != Owner.MAIN) callbacks.addAll(previewPreempts.values)
         }
         callbacks.forEach { invokeSafely(it) }
+        // 回调只是 pause;被抢占方 AudioTrack 里已提交的音频要立刻 flush,
+        // 否则它会继续播完,与新的属主重叠(issue 00035 的 ~100ms 叠加)。
+        runCatching { GateFlushTargets.flushPreview(null) }
         return previous
     }
 
