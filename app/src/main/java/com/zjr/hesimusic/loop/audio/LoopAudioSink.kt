@@ -206,6 +206,14 @@ class LoopAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
+        com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.onBuffer(
+            sink = "M3",
+            buffer = buffer,
+            presentationTimeUs = presentationTimeUs,
+            sampleRate = sampleRate,
+            channels = channelCount,
+            bytesPerFrame = bytesPerFrame,
+        )
         val before = buffer.position()
         val result = handleBufferInner(buffer, presentationTimeUs, encodedAccessUnitCount)
         val bytes = (buffer.position() - before).coerceAtLeast(0)

@@ -46,6 +46,8 @@ class TapAudioSink(
     private var lastBufferLogMs = 0L
     private var lastDutyLogMs = 0L
     private var tapBytesPerFrame = 0
+    private var inputSampleRate = 0
+    private var inputChannels = 0
     private var seenFrames = 0L
     private var writtenFrames = 0L
     private var tapWasActive = false
@@ -69,6 +71,8 @@ class TapAudioSink(
     ) {
         controller.tapEngineSeamsEnabled = false
         tapBytesPerFrame = (inputFormat.channelCount * 2).coerceAtLeast(0)
+        inputSampleRate = inputFormat.sampleRate
+        inputChannels = inputFormat.channelCount
         sinkBytesPerFrame = bytesPerFrameOf(inputFormat)
         if (MimeTypes.AUDIO_RAW == inputFormat.sampleMimeType &&
             inputFormat.channelCount > 0 &&
@@ -101,6 +105,15 @@ class TapAudioSink(
         encodedAccessUnitCount: Int,
     ): Boolean {
         handledBuffers += 1L
+        // issue 00035:写入层重复/回读检测(只读 buffer,不改变位置)。
+        com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.onBuffer(
+            sink = "SOURCE",
+            buffer = buffer,
+            presentationTimeUs = presentationTimeUs,
+            sampleRate = inputSampleRate,
+            channels = inputChannels,
+            bytesPerFrame = tapBytesPerFrame,
+        )
         if (buffer.hasRemaining()) {
             // 00023 后续的分段计时：seek 请求 → 首个 PCM 进 sink（数据侧终点）。
             LoopPreviewDebugBridge.seekStages.noteFirstBuffer()

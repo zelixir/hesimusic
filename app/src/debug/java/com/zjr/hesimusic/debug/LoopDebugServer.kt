@@ -603,6 +603,8 @@ object LoopDebugServer {
             "invariantProbe" to PlaybackInvariantMonitor.lastSampleMap(),
             // 设备侧 5ms 采样：最近一次停写段时长，避免 HTTP 轮询把计数粒度误判成静音。
             "lastWriteGapMs" to FrameGapRecorder.lastGapMs(),
+            // issue 00035:写入层重复/回读计数(<=300ms 内同一 10ms 块被写两次)。
+            "duplicateWrite" to com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.snapshot(),
             "library" to library,
             "server" to linkedMapOf(
                 "version" to VERSION,

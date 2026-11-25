@@ -488,7 +488,7 @@ class PreviewPlayer @Inject constructor(
             p.seekTo(target)
             recordAppliedSeek(target)
             _sourceFirstBlockReady.value = false
-            if (play) p.play() else p.pause()
+            if (play) { ensurePreviewGate(); p.play() } else p.pause()
             markSourceReadyFromState(p)
             updatePositionOnce()
             Log.i(TAG, "free audition native source target=" + target)
@@ -506,7 +506,7 @@ class PreviewPlayer @Inject constructor(
         } else if (p.playbackState == Player.STATE_IDLE) {
             p.prepare()
         }
-        if (play) p.play() else p.pause()
+        if (play) { ensurePreviewGate(); p.play() } else p.pause()
         sourceActive = false
         _outsideLoop.value = true
         updatePositionOnce()
@@ -559,7 +559,7 @@ class PreviewPlayer @Inject constructor(
             if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
                 p.prepare()
             }
-            if (play) p.play() else p.pause()
+            if (play) { ensurePreviewGate(); p.play() } else p.pause()
             markSourceReadyFromState(p)
             updatePositionOnce()
             Log.i(TAG, "arm loop source ready targetT=" + targetT + " window=" + w)
@@ -576,7 +576,7 @@ class PreviewPlayer @Inject constructor(
         } else if (p.playbackState == Player.STATE_IDLE) {
             p.prepare()
         }
-        if (play) p.play() else p.pause()
+        if (play) { ensurePreviewGate(); p.play() } else p.pause()
         sourceActive = false
         updatePositionOnce()
         Log.i(TAG, "arm loop m3 target=" + target + " window=" + window)
@@ -611,6 +611,7 @@ class PreviewPlayer @Inject constructor(
             Log.w(TAG, "play from IDLE -> prepare()")
             p.prepare()
         }
+        ensurePreviewGate()
         p.play()
         sourceActive = false
         updatePositionOnce()
@@ -661,6 +662,7 @@ class PreviewPlayer @Inject constructor(
             // 自由试听里继续播放:整曲源/直通已经在位,只 play。
             this.mode = mode
             if (p.playbackState == Player.STATE_IDLE) p.prepare()
+            ensurePreviewGate()
             p.play()
             updatePositionOnce()
             return
@@ -679,6 +681,7 @@ class PreviewPlayer @Inject constructor(
                 Log.w(TAG, "playFromCurrent from IDLE -> prepare()")
                 p.prepare()
             }
+            ensurePreviewGate()
             p.play()
             updatePositionOnce()
             Log.d(TAG, "playFromCurrent source mode=" + mode + " window=" + window)
@@ -713,6 +716,7 @@ class PreviewPlayer @Inject constructor(
             Log.w(TAG, "playFromCurrent from IDLE -> prepare()")
             p.prepare()
         }
+        ensurePreviewGate()
         p.play()
         updatePositionOnce()
         Log.d(TAG, "playFromCurrent mode=" + mode + " window=" + window)
@@ -743,6 +747,16 @@ class PreviewPlayer @Inject constructor(
      *
      * @return tap 是否已经打开(格式已 configure 时 setPcmTap 会立即建文件)
      */
+    /**
+     * issue 00035 P0:任何 p.play() 之前先确认/抢占出声权。
+     * 最后起播者拥有出声权:若当前是 MAIN 或其它预览实例,claimPreview(this) 会先把它暂停。
+     */
+    private fun ensurePreviewGate() {
+        if (!AudioOutputGate.isOwnedBy(this)) {
+            AudioOutputGate.claimPreview(this)
+        }
+    }
+
     fun applyDebugTap(file: java.io.File?): Boolean {
         controller.setPcmTap(file)
         return controller.isTapActive
@@ -933,7 +947,7 @@ class PreviewPlayer @Inject constructor(
                 p.seekTo(target)
                 recordAppliedSeek(target)
                 // 从 ENDED 拖回任意位置:保持播放意图(media3 在 ENDED 下 seek 后不一定自启)。
-                if (wantPlay && !p.isPlaying) p.play()
+                if (wantPlay && !p.isPlaying) { ensurePreviewGate(); p.play() }
                 updatePositionOnce()
                 Log.d(TAG, "free audition seek target=" + target + " wantPlay=" + wantPlay)
                 return
@@ -1002,7 +1016,7 @@ class PreviewPlayer @Inject constructor(
                 val windowStartT = sourceStartMs(this.mode)
                 p.seekTo(windowStartT)
                 recordAppliedSeek(windowStartT)
-                if (wasPlaying) p.play() else p.pause()
+                if (wasPlaying) { ensurePreviewGate(); p.play() } else p.pause()
                 updatePositionOnce()
                 return
             }
@@ -1010,7 +1024,7 @@ class PreviewPlayer @Inject constructor(
                 val windowStartT = sourceStartMs(this.mode)
                 p.seekTo(windowStartT)
                 recordAppliedSeek(windowStartT)
-                if (wasPlaying) p.play() else p.pause()
+                if (wasPlaying) { ensurePreviewGate(); p.play() } else p.pause()
                 markSourceReadyFromState(p)
                 updatePositionOnce()
                 Log.d(TAG, "source window updated window=" + newWindow + " wasPlaying=" + wasPlaying)
@@ -1036,7 +1050,7 @@ class PreviewPlayer @Inject constructor(
         val wasPlaying = p.isPlaying
         degradeRetryUsed = false
         seekRaw(modeStartMs())
-        if (wasPlaying) p.play() else p.playWhenReady = false
+        if (wasPlaying) { ensurePreviewGate(); p.play() } else p.playWhenReady = false
         updatePositionOnce()
     }
 

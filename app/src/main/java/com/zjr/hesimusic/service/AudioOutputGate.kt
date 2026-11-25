@@ -127,6 +127,11 @@ object AudioOutputGate {
         return previous
     }
 
+    /** 当前领地是否属于这个预览实例(用于 play 前判断是否需要 claim)。 */
+    fun isOwnedBy(token: Any): Boolean = synchronized(lock) {
+        owner == Owner.PREVIEW && previewOwner === token
+    }
+
     /** 主播放确认不再出声(暂停/播完)时释放领地;非属主调用是 no-op。 */
     fun releaseMain() {
         synchronized(lock) {
