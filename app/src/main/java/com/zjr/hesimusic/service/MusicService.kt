@@ -524,12 +524,8 @@ class MusicService : MediaSessionService() {
         } catch (t: Throwable) {
             Log.w(TAG, "pause main for exclusivity failed", t)
         }
-        // 抢占方要求"不只是 pause":把主 sink 未播缓冲也丢掉,避免 pause 后仍排空叠音。
-        runCatching {
-            com.zjr.hesimusic.loop.audio.AudioSinkRegistry.flushOwner(
-                com.zjr.hesimusic.loop.audio.AudioSinkRegistry.MAIN_OWNER_NAME,
-            )
-        }
+        // 抢占方要求"不只是 pause":只 flush MediaModule 注册的这枚主 sink。
+        GateFlushTargets.flushMain(this)
     }
 
     private fun startPeriodicSave() {

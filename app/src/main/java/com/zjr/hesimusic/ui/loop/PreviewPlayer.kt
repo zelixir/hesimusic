@@ -44,6 +44,7 @@ import com.zjr.hesimusic.loop.audio.source.PcmFileFormatProbe
 import com.zjr.hesimusic.loop.audio.source.RingBandSource
 import com.zjr.hesimusic.loop.audio.source.SourceRenderersFactory
 import com.zjr.hesimusic.service.AudioOutputGate
+import com.zjr.hesimusic.service.GateFlushTargets
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -865,8 +866,8 @@ class PreviewPlayer @Inject constructor(
             } catch (t: Throwable) {
                 Log.w(TAG, "preempt pause failed", t)
             }
-            // 被抢占:丢掉旧 sink 未播缓冲,不给"pause 后还在排空"留窗口。
-            currentSink?.let { sink -> flushSinkOnPlaybackThread(p, sink, 150L) }
+            // 被抢占:先 flush 明确的预览 sink(claimMain 抢占 PREVIEW 的路径)。
+            GateFlushTargets.flushPreview(context)
             _isPlaying.value = false
         }
         noteOutputPreempted("another source claimed the output")
@@ -1238,6 +1239,8 @@ class PreviewPlayer @Inject constructor(
             .build()
         val onSinkCreated: (AudioSink) -> Unit = { sink ->
             currentSink = sink
+            // 抢占 flush 只认这枚明确的预览 sink 引用。
+            GateFlushTargets.setPreviewSink(sink)
             AudioSinkRegistry.register(
                 owner = this,
                 sink = sink,
@@ -1449,6 +1452,7 @@ class PreviewPlayer @Inject constructor(
         }
         // 释放/排空已完成,此时才关旧 controller 的 tap;新源会在 registerTap 时重开。
         controller.setPcmTap(null)
+        sink?.let { GateFlushTargets.clearPreviewSink(it) }
         AudioSinkRegistry.unregister(this)
         PreviewPlayerRegistry.unregister(this)
         Log.i(

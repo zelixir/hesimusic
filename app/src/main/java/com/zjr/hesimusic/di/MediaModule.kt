@@ -77,6 +77,8 @@ object MediaModule {
         // "主播放 + 预览" 是否同时出声;tap 默认不包含主路,避免污染预览 PCM。
         val mainSinkOwner = Any()
         val registerMainSink: (androidx.media3.exoplayer.audio.AudioSink) -> Unit = { sink ->
+            // 抢占 flush 只认这枚明确的主 sink 引用。
+            com.zjr.hesimusic.service.GateFlushTargets.setMainSink(sink)
             com.zjr.hesimusic.loop.audio.AudioSinkRegistry.register(
                 owner = mainSinkOwner,
                 sink = sink,
