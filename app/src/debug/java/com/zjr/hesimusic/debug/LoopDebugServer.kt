@@ -1936,16 +1936,22 @@ object LoopDebugServer {
      * - activeAudioSinks: 仍登记着的音频 sink 数(正常 0)
      * - players/sinks: 具体嫌疑项(id/owner/class)
      */
-    private fun handleDebugSinks(): Map<String, Any?> = linkedMapOf(
-        "activePreviewPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.activeCount(),
-        "activeAudioSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.activeCount(),
-        "players" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.suspects(),
-        "sinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.suspects(),
-        // 逐 sink 的写入统计:两次轮询的 framesPerSec 同时 >0 = 双路在写(不依赖 dumpsys)。
-        "sinkStats" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.stats(),
-        "sweptPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.releasedBySweepCount(),
-        "sweptSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.releasedBySweepCount(),
-    )
+    private fun handleDebugSinks(): Map<String, Any?> {
+        // 只采一次:stats() 会更新 lastFrames,再调一次会把 framesPerSec 全变成 0。
+        val sinkStats = com.zjr.hesimusic.loop.audio.AudioSinkRegistry.stats()
+        return linkedMapOf(
+            "activePreviewPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.activeCount(),
+            "activeAudioSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.activeCount(),
+            "players" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.suspects(),
+            "sinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.suspects(),
+            // 逐 sink 的写入统计:两次轮询的 framesPerSec 同时 >0 = 双路在写(不依赖 dumpsys)。
+            "sinkStats" to sinkStats,
+            // 汇总:同一采样里 framesPerSec>0 的 sink 数(含主路)。2 = 主播放+预览同时出声。
+            "audibleCount" to sinkStats.count { ((it["framesPerSec"] as? Long) ?: 0L) > 0L },
+            "sweptPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.releasedBySweepCount(),
+            "sweptSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.releasedBySweepCount(),
+        )
+    }
 
     private suspend fun handleDebugTap(body: JSONObject?): Map<String, Any?> {
         val d = deps()
@@ -1968,7 +1974,8 @@ object LoopDebugServer {
             resolved
         }
         // 默认同时 tap 主播放 + 预览;做"只取预览、不混入主播放"的取证时传 main=false。
-        val tapMain = body?.optBoolean("main", true) ?: true
+        // issue 00035:默认只 tap 预览;主路可选(main=true),避免污染预览 PCM。
+        val tapMain = body?.optBoolean("main", false) ?: false
         var previewAttached = false
         var previewTapActive = false
         var sinkTapTargets = 0
@@ -1985,7 +1992,7 @@ object LoopDebugServer {
             // 关键兜底(issue 00035):把 tap 直接设到**每一个**已注册 sink 自己的 controller。
             // PreviewProbe 可能指向旧实例;而真正出声的 TapAudioSink 是另一个 controller,
             // 只设 probe 会出现"sink 已注册但 tapBytes=0"。
-            val applied = com.zjr.hesimusic.loop.audio.AudioSinkRegistry.setDebugTap(file)
+            val applied = com.zjr.hesimusic.loop.audio.AudioSinkRegistry.setDebugTap(file, includeMain = tapMain)
             sinkTapTargets = applied[0]
             sinkTapActive = applied[1]
         } catch (t: Throwable) {

@@ -1222,7 +1222,12 @@ class PreviewPlayer @Inject constructor(
             .build()
         val onSinkCreated: (AudioSink) -> Unit = { sink ->
             currentSink = sink
-            AudioSinkRegistry.register(this, sink) { runCatching { sink.release() } }
+            AudioSinkRegistry.register(
+                owner = this,
+                sink = sink,
+                release = { runCatching { sink.release() } },
+                ownerName = "Preview",
+            )
             Log.i(
                 TAG,
                 "audio sink registered kind=" + kind +

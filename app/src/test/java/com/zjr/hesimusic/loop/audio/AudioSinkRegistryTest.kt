@@ -38,8 +38,8 @@ class AudioSinkRegistryTest {
         var releasedB = 0
         val ownerA = Any()
         val ownerB = Any()
-        AudioSinkRegistry.register(ownerA, null) { releasedA += 1 }
-        AudioSinkRegistry.register(ownerB, null) { releasedB += 1 }
+        AudioSinkRegistry.register(ownerA, null, release = { releasedA += 1 })
+        AudioSinkRegistry.register(ownerB, null, release = { releasedB += 1 })
         assertEquals(2, AudioSinkRegistry.activeCount())
 
         val swept = AudioSinkRegistry.releaseAllExcept(ownerB)
@@ -53,7 +53,7 @@ class AudioSinkRegistryTest {
     @Test
     fun unregisterLeavesRegistryEmpty() {
         val owner = Any()
-        AudioSinkRegistry.register(owner, null) { }
+        AudioSinkRegistry.register(owner, null, release = { })
         AudioSinkRegistry.unregister(owner)
         assertEquals(0, AudioSinkRegistry.activeCount())
     }
@@ -62,7 +62,9 @@ class AudioSinkRegistryTest {
     fun threeCreationsKeepOnlyTheLastSink() {
         var released = 0
         val owners = listOf(Any(), Any(), Any())
-        owners.forEach { AudioSinkRegistry.register(it, null) { released += 1 } }
+        owners.forEach { owner ->
+            AudioSinkRegistry.register(owner, null, release = { released += 1 })
+        }
         assertEquals(3, AudioSinkRegistry.activeCount())
 
         val swept = AudioSinkRegistry.releaseAllExcept(owners.last())
@@ -75,8 +77,8 @@ class AudioSinkRegistryTest {
     @Test
     fun throwingReleaseDoesNotBlockOtherSweepsAndRegistryEmpties() {
         var released = 0
-        AudioSinkRegistry.register(Any(), null) { throw IllegalStateException("boom") }
-        AudioSinkRegistry.register(Any(), null) { released += 1 }
+        AudioSinkRegistry.register(Any(), null, release = { throw IllegalStateException("boom") })
+        AudioSinkRegistry.register(Any(), null, release = { released += 1 })
 
         val swept = AudioSinkRegistry.releaseAllExcept(null)
 
@@ -92,8 +94,8 @@ class AudioSinkRegistryTest {
         val sinkB = FakeSink(frames = 0L)
         val ownerA = Any()
         val ownerB = Any()
-        AudioSinkRegistry.register(ownerA, sinkA) { }
-        AudioSinkRegistry.register(ownerB, sinkB) { }
+        AudioSinkRegistry.register(ownerA, sinkA, release = { })
+        AudioSinkRegistry.register(ownerB, sinkB, release = { })
         assertEquals(2, AudioSinkRegistry.debugTapTargets().size)
 
         val first = AudioSinkRegistry.stats()
@@ -112,11 +114,32 @@ class AudioSinkRegistryTest {
     }
 
     @Test
+    fun mainSinkIsCountedButExcludedFromTapByDefault() {
+        val mainSink = FakeSink(frames = 500L)
+        val previewSink = FakeSink(frames = 100L)
+        AudioSinkRegistry.register(Any(), mainSink, release = { }, ownerName = AudioSinkRegistry.MAIN_OWNER_NAME)
+        AudioSinkRegistry.register(Any(), previewSink, release = { }, ownerName = "Preview")
+
+        assertEquals(2, AudioSinkRegistry.stats().size)
+        assertEquals(
+            "Preview",
+            AudioSinkRegistry.stats().first { it["sink"] == "FakeSink" && it["frames"] == 100L }["owner"],
+        )
+        assertEquals("默认 tap 不含主路", 1, AudioSinkRegistry.debugTapTargets().size)
+        assertEquals("显式 includeMain 才包含主路", 2, AudioSinkRegistry.debugTapTargets(includeMain = true).size)
+
+        val applied = AudioSinkRegistry.setDebugTap(java.io.File("tap.wav"))
+        assertEquals(1, applied[0])
+        assertTrue(previewSink.debugTapActive())
+        assertTrue(!mainSink.debugTapActive())
+    }
+
+    @Test
     fun debugTapTargetsReceiveTapDirectly() {
         val sinkA = FakeSink()
         val sinkB = FakeSink()
-        AudioSinkRegistry.register(Any(), sinkA) { }
-        AudioSinkRegistry.register(Any(), sinkB) { }
+        AudioSinkRegistry.register(Any(), sinkA, release = { })
+        AudioSinkRegistry.register(Any(), sinkB, release = { })
         AudioSinkRegistry.debugTapTargets().forEach { it.applyDebugTap(java.io.File("tap.wav")) }
         assertTrue(sinkA.debugTapActive())
         assertTrue(sinkB.debugTapActive())
@@ -126,7 +149,7 @@ class AudioSinkRegistryTest {
 
     @Test
     fun suspectsAreEmptyAfterSweep() {
-        AudioSinkRegistry.register(Any(), "FakeSink") { }
+        AudioSinkRegistry.register(Any(), "FakeSink", release = { })
         assertEquals(1, AudioSinkRegistry.suspects().size)
         AudioSinkRegistry.releaseAllExcept(null)
         assertEquals(0, AudioSinkRegistry.suspects().size)

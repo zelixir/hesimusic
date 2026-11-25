@@ -73,10 +73,21 @@ object MediaModule {
         val route = MainPlayerRoute.of(LoopSourceMainPlayer.shouldUseSourceForMainPlayer())
         MainPlayerRouting.activate(route)
         LoopSourceMainPlayer.activateMainPlayer(route.useSourceForMainPlayer)
+        // issue 00035:主播放 sink 也进注册表(owner=Main),这样 /debug/sinks 能判定
+        // "主播放 + 预览" 是否同时出声;tap 默认不包含主路,避免污染预览 PCM。
+        val mainSinkOwner = Any()
+        val registerMainSink: (androidx.media3.exoplayer.audio.AudioSink) -> Unit = { sink ->
+            com.zjr.hesimusic.loop.audio.AudioSinkRegistry.register(
+                owner = mainSinkOwner,
+                sink = sink,
+                release = { runCatching { sink.release() } },
+                ownerName = com.zjr.hesimusic.loop.audio.AudioSinkRegistry.MAIN_OWNER_NAME,
+            )
+        }
         val renderersFactory = if (MainPlayerRouting.renderersUseSource(route)) {
-            SourceRenderersFactory(context, loopAudioController)
+            SourceRenderersFactory(context, loopAudioController, registerMainSink)
         } else {
-            LoopRenderersFactory(context, loopAudioController)
+            LoopRenderersFactory(context, loopAudioController, registerMainSink)
         }
         val defaultMediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
         val loopAwareFactory = LoopAwareMediaSourceFactory(

@@ -13,8 +13,12 @@ package com.zjr.hesimusic.loop.audio
  */
 object AudioSinkRegistry {
 
+    /** 主播放 sink 的 owner 名(与预览区分;tap 默认不包含它)。 */
+    const val MAIN_OWNER_NAME = "Main"
+
     private class Entry(
         val owner: Any,
+        val ownerName: String,
         val sink: Any?,
         val release: () -> Unit,
         val id: Long,
@@ -33,10 +37,15 @@ object AudioSinkRegistry {
     private var currentTapFile: java.io.File? = null
 
     /** 登记一个 sink;释放动作由调用方提供(生产 = sink.release())。 */
-    fun register(owner: Any, sink: Any?, release: () -> Unit): Long {
+    fun register(
+        owner: Any,
+        sink: Any?,
+        release: () -> Unit,
+        ownerName: String = owner.javaClass.simpleName,
+    ): Long {
         synchronized(lock) {
             nextId += 1L
-            entries[owner] = Entry(owner, sink, release, nextId)
+            entries[owner] = Entry(owner, ownerName, sink, release, nextId)
             // 先开 tap、后建 sink 的时序:新 sink 立刻补挂当前文件。
             (sink as? DebugAudioSink)?.applyDebugTap(currentTapFile)
             return nextId
@@ -57,24 +66,27 @@ object AudioSinkRegistry {
             linkedMapOf<String, Any?>(
                 "id" to it.id,
                 "sink" to (it.sink?.javaClass?.simpleName ?: "unknown"),
-                "owner" to it.owner.javaClass.simpleName,
+                "owner" to it.ownerName,
             )
         }
     }
 
     /** 当前可接受 debug tap 的 sink(按 sink 自己的 controller 设置,不依赖 PreviewProbe)。 */
-    fun debugTapTargets(): List<DebugAudioSink> = synchronized(lock) {
-        entries.values.mapNotNull { it.sink as? DebugAudioSink }
-    }
+    fun debugTapTargets(includeMain: Boolean = false): List<DebugAudioSink> =
+        synchronized(lock) {
+            entries.values
+                .filter { includeMain || it.ownerName != MAIN_OWNER_NAME }
+                .mapNotNull { it.sink as? DebugAudioSink }
+        }
 
     /**
      * 把 tap 设到**所有**已注册 sink 的 controller,并记住当前文件给之后创建的 sink。
      *
      * @return [targets, active] 两个计数(供 /debug/tap 响应)
      */
-    fun setDebugTap(file: java.io.File?): IntArray {
+    fun setDebugTap(file: java.io.File?, includeMain: Boolean = false): IntArray {
         currentTapFile = file
-        val targets = debugTapTargets()
+        val targets = debugTapTargets(includeMain)
         var active = 0
         targets.forEach { if (it.applyDebugTap(file)) active += 1 }
         return intArrayOf(targets.size, active)
@@ -101,6 +113,7 @@ object AudioSinkRegistry {
                 e.lastAtMs = now
                 linkedMapOf<String, Any?>(
                     "id" to e.id,
+                    "owner" to e.ownerName,
                     "sink" to (e.sink?.javaClass?.simpleName ?: "unknown"),
                     "frames" to frames,
                     "framesPerSec" to fps,
