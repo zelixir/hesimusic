@@ -35,6 +35,7 @@ import java.nio.ByteOrder
 class LoopAudioSink(
     private val controller: LoopAudioController,
     delegate: AudioSink,
+    private val gateOwner: com.zjr.hesimusic.service.AudioOutputGate.Owner? = null,
 ) : ForwardingAudioSink(delegate), com.zjr.hesimusic.loop.audio.DebugAudioSink {
 
     private val engine: LoopPcmEngine
@@ -206,13 +207,15 @@ class LoopAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
-        com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.onBuffer(
+        SinkWriteAudit.onWrite(
             sink = "M3",
+            expected = gateOwner,
             buffer = buffer,
             presentationTimeUs = presentationTimeUs,
             sampleRate = sampleRate,
             channels = channelCount,
             bytesPerFrame = bytesPerFrame,
+            source = "input",
         )
         val before = buffer.position()
         val result = handleBufferInner(buffer, presentationTimeUs, encodedAccessUnitCount)
@@ -224,6 +227,34 @@ class LoopAudioSink(
     }
 
     override fun debugWrittenFrames(): Long = totalWrittenFrames.get()
+
+    /**
+     * issue 00035 P0:所有直写 delegate 的路径(输入/重放/seam)统一走这里,
+     * 保证计数 + 闸门断言 + 重复检测不遗漏。
+     */
+    private fun writeToDelegate(
+        buffer: ByteBuffer,
+        presentationTimeUs: Long,
+        source: String,
+    ): Boolean {
+        SinkWriteAudit.onWrite(
+            sink = "M3",
+            expected = gateOwner,
+            buffer = buffer,
+            presentationTimeUs = presentationTimeUs,
+            sampleRate = sampleRate,
+            channels = channelCount,
+            bytesPerFrame = bytesPerFrame,
+            source = source,
+        )
+        val before = buffer.position()
+        val accepted = super.handleBuffer(buffer, presentationTimeUs, 1)
+        val written = (buffer.position() - before).coerceAtLeast(0)
+        if (written > 0 && bytesPerFrame > 0) {
+            totalWrittenFrames.addAndGet(written.toLong() / bytesPerFrame)
+        }
+        return accepted
+    }
 
     private fun handleBufferInner(
         buffer: ByteBuffer,
@@ -649,7 +680,7 @@ class LoopAudioSink(
         val consumedFrames = pending.offset / bytesPerFrame
         val pts = pending.ptsUs + consumedFrames * 1_000_000L / sampleRate
         val accepted = try {
-            super.handleBuffer(slice, pts + outputStreamOffsetUs + seamPtsBiasUs, 1)
+            writeToDelegate(slice, pts + outputStreamOffsetUs + seamPtsBiasUs, "seam")
         } catch (t: Throwable) {
             try {
                 Log.w("LoopPerf", "seam write failed pts=" + pts, t)
@@ -717,7 +748,7 @@ class LoopAudioSink(
         val accept: () -> Boolean = {
             buffer.position(start)
             buffer.limit(end)
-            super.handleBuffer(buffer, mediaPtsUs + outputStreamOffsetUs + seamPtsBiasUs, 1)
+            writeToDelegate(buffer, mediaPtsUs + outputStreamOffsetUs + seamPtsBiasUs, "source")
         }
         seamLog(
             "source write attempt=1 pts=" + mediaPtsUs + " bias=" + seamPtsBiasUs +
@@ -1278,7 +1309,7 @@ class LoopAudioSink(
         }
         try {
             // pending.ptsUs 是引擎媒体时间；delegate 必须看到同一 offset 域。
-            super.handleBuffer(bb, delegatePtsUs, 1)
+            writeToDelegate(bb, delegatePtsUs, "replay")
         } catch (t: Throwable) {
             try {
                 Log.w("LoopPerf", "replay write failed pts=" + delegatePtsUs + " " + engine.debugStateString(), t)

@@ -1249,9 +1249,19 @@ class PreviewPlayer @Inject constructor(
             )
         }
         val renderersFactory = if (kind == EngineKind.SOURCE) {
-            SourceRenderersFactory(context, controller, onSinkCreated)
+            SourceRenderersFactory(
+                context,
+                controller,
+                onSinkCreated,
+                AudioOutputGate.Owner.PREVIEW,
+            )
         } else {
-            LoopRenderersFactory(context, controller, onSinkCreated)
+            LoopRenderersFactory(
+                context,
+                controller,
+                onSinkCreated,
+                AudioOutputGate.Owner.PREVIEW,
+            )
         }
         val builder = ExoPlayer.Builder(context)
             .setRenderersFactory(renderersFactory)
@@ -1406,10 +1416,8 @@ class PreviewPlayer @Inject constructor(
 
     private fun releasePlayerOnly() {
         LoopPreviewDebugBridge.release()
-        // issue 00035:旧 controller 上残留的 tap 也必须关掉 —— 否则泄漏的 sink
-        // 会继续往同一个 wav 里写,和当前源混成一个文件,互相关结果不可信。
-        // 引擎切换时新源会在 registerTap 时用 bridge 记住的 currentTap 重新打开。
-        controller.setPcmTap(null)
+        // issue 00035 P1:release 期间**不要**先关 tap —— 旧 sink 排空/重放的数据
+        // 必须也写进 wav,否则"叠加"会被构造性地过滤掉。释放完成后再关(见下)。
         LoopSourcePauseGate.reset()
         LoopPlayheadProbe.reset()
         handler.removeCallbacks(ticker)
@@ -1437,6 +1445,8 @@ class PreviewPlayer @Inject constructor(
         } else {
             sink?.let { runCatching { it.release() } }
         }
+        // 释放/排空已完成,此时才关旧 controller 的 tap;新源会在 registerTap 时重开。
+        controller.setPcmTap(null)
         AudioSinkRegistry.unregister(this)
         PreviewPlayerRegistry.unregister(this)
         Log.i(

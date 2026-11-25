@@ -34,6 +34,7 @@ import java.nio.ByteBuffer
 class TapAudioSink(
     delegate: AudioSink,
     private val controller: LoopAudioController,
+    private val gateOwner: com.zjr.hesimusic.service.AudioOutputGate.Owner? = null,
 ) : ForwardingAudioSink(delegate), com.zjr.hesimusic.loop.audio.DebugAudioSink {
 
     private data class WrittenRange(
@@ -106,13 +107,15 @@ class TapAudioSink(
     ): Boolean {
         handledBuffers += 1L
         // issue 00035:写入层重复/回读检测(只读 buffer,不改变位置)。
-        com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.onBuffer(
+        com.zjr.hesimusic.loop.audio.SinkWriteAudit.onWrite(
             sink = "SOURCE",
+            expected = gateOwner,
             buffer = buffer,
             presentationTimeUs = presentationTimeUs,
             sampleRate = inputSampleRate,
             channels = inputChannels,
             bytesPerFrame = tapBytesPerFrame,
+            source = "input",
         )
         if (buffer.hasRemaining()) {
             // 00023 后续的分段计时：seek 请求 → 首个 PCM 进 sink（数据侧终点）。
@@ -307,6 +310,7 @@ class SourceRenderersFactory(
     private val controller: LoopAudioController,
     /** sink 创建回调(issue 00035):登记到 AudioSinkRegistry,泄漏时可被兜底 release。 */
     private val onAudioSinkCreated: ((AudioSink) -> Unit)? = null,
+    private val gateOwner: com.zjr.hesimusic.service.AudioOutputGate.Owner? = null,
 ) : DefaultRenderersFactory(context) {
 
     override fun buildAudioSink(
@@ -318,7 +322,7 @@ class SourceRenderersFactory(
             .setEnableFloatOutput(false)
             .setEnableAudioTrackPlaybackParams(playbackParams)
             .build()
-        val sink = TapAudioSink(delegate, controller)
+        val sink = TapAudioSink(delegate, controller, gateOwner)
         onAudioSinkCreated?.invoke(sink)
         return sink
     }

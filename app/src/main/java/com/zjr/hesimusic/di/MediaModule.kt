@@ -85,9 +85,19 @@ object MediaModule {
             )
         }
         val renderersFactory = if (MainPlayerRouting.renderersUseSource(route)) {
-            SourceRenderersFactory(context, loopAudioController, registerMainSink)
+            SourceRenderersFactory(
+                context,
+                loopAudioController,
+                registerMainSink,
+                com.zjr.hesimusic.service.AudioOutputGate.Owner.MAIN,
+            )
         } else {
-            LoopRenderersFactory(context, loopAudioController, registerMainSink)
+            LoopRenderersFactory(
+                context,
+                loopAudioController,
+                registerMainSink,
+                com.zjr.hesimusic.service.AudioOutputGate.Owner.MAIN,
+            )
         }
         val defaultMediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
         val loopAwareFactory = LoopAwareMediaSourceFactory(

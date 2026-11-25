@@ -605,6 +605,8 @@ object LoopDebugServer {
             "lastWriteGapMs" to FrameGapRecorder.lastGapMs(),
             // issue 00035:写入层重复/回读计数(<=300ms 内同一 10ms 块被写两次)。
             "duplicateWrite" to com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.snapshot(),
+            // issue 00035 P0:sink 写入时闸门属主断言违规计数。
+            "gateViolations" to com.zjr.hesimusic.loop.audio.SinkWriteAudit.snapshot(),
             "library" to library,
             "server" to linkedMapOf(
                 "version" to VERSION,

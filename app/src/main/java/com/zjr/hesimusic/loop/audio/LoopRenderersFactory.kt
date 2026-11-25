@@ -18,6 +18,7 @@ class LoopRenderersFactory(
     private val controller: LoopAudioController,
     /** sink 创建回调(issue 00035):登记到 AudioSinkRegistry,泄漏时可被兜底 release。 */
     private val onAudioSinkCreated: ((AudioSink) -> Unit)? = null,
+    private val gateOwner: com.zjr.hesimusic.service.AudioOutputGate.Owner? = null,
 ) : DefaultRenderersFactory(context) {
 
     override fun buildAudioSink(
@@ -29,7 +30,7 @@ class LoopRenderersFactory(
             .setEnableFloatOutput(floatOutput)
             .setEnableAudioTrackPlaybackParams(playbackParams)
             .build()
-        val sink = LoopAudioSink(controller, delegate)
+        val sink = LoopAudioSink(controller, delegate, gateOwner)
         onAudioSinkCreated?.invoke(sink)
         return sink
     }
