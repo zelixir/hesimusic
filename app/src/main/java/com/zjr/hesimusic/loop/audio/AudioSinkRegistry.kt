@@ -71,6 +71,16 @@ object AudioSinkRegistry {
         }
     }
 
+    /** 抢占时尽力 flush 某个属主的所有 sink(主线程调用,逐个兜异常)。 */
+    fun flushOwner(ownerName: String): Int {
+        val targets = synchronized(lock) {
+            entries.values.filter { it.ownerName == ownerName }
+                .mapNotNull { it.sink as? DebugAudioSink }
+        }
+        targets.forEach { runCatching { it.debugFlush() } }
+        return targets.size
+    }
+
     /** 当前可接受 debug tap 的 sink(按 sink 自己的 controller 设置,不依赖 PreviewProbe)。 */
     fun debugTapTargets(includeMain: Boolean = false): List<DebugAudioSink> =
         synchronized(lock) {
@@ -115,6 +125,7 @@ object AudioSinkRegistry {
                     "id" to e.id,
                     "owner" to e.ownerName,
                     "sink" to (e.sink?.javaClass?.simpleName ?: "unknown"),
+                    "gateOwner" to ds?.debugGateOwner(),
                     "frames" to frames,
                     "framesPerSec" to fps,
                     "tapActive" to (ds?.debugTapActive() ?: false),

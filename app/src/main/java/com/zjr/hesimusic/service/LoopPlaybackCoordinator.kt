@@ -899,6 +899,7 @@ class LoopPlaybackCoordinator @Inject constructor(
             )
             loopIntent.clearEntry(songId)
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
+            com.zjr.hesimusic.service.AudioOutputGate.claimMain()
             player.play()
         }
     }
@@ -919,6 +920,7 @@ class LoopPlaybackCoordinator @Inject constructor(
                 " state=" + player.playbackState + " pos=" + player.currentPosition,
         )
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        com.zjr.hesimusic.service.AudioOutputGate.claimMain()
         player.play()
     }
 
@@ -1210,7 +1212,8 @@ class LoopPlaybackCoordinator @Inject constructor(
                 loopIntent.clearEntry(w.songId)
                 LoopClaimStore.invalidate()
                 if (player.playbackState == Player.STATE_IDLE) player.prepare()
-                player.play()
+                com.zjr.hesimusic.service.AudioOutputGate.claimMain()
+            player.play()
                 Log.i(
                     TAG_PERF,
                     "entry on installed source songId=" + w.songId +
@@ -1416,8 +1419,10 @@ class LoopPlaybackCoordinator @Inject constructor(
             // 00029：入口在源 READY 前是暂停的（旧位置绝不出声），这里才是真正的起播点。
             // 先清 entry，再 play（媒体会话层的入口闸门只拦"源未就绪时的普通 play"）。
             loopIntent.clearEntry(w.songId)
+            com.zjr.hesimusic.service.AudioOutputGate.claimMain()
             player.play()
         } else if (revive.play) {
+            com.zjr.hesimusic.service.AudioOutputGate.claimMain()
             player.play()
         }
         // play() 已经发出：旧项留到 claim 发布（~READY+350ms）时再删。首声先出来，
@@ -1487,7 +1492,8 @@ class LoopPlaybackCoordinator @Inject constructor(
                 publishPendingSourceInstall(force = true)
                 if (entryPending) {
                     if (player.playbackState == Player.STATE_IDLE) player.prepare()
-                    player.play()
+                    com.zjr.hesimusic.service.AudioOutputGate.claimMain()
+            player.play()
                     Log.w(TAG_PERF, "entry played on publish timeout songId=" + window.songId)
                 }
             }
@@ -1644,7 +1650,10 @@ class LoopPlaybackCoordinator @Inject constructor(
             )
         } else {
             if (revive.prepare) player.prepare()
-            if (revive.play) player.play()
+            if (revive.play) {
+                com.zjr.hesimusic.service.AudioOutputGate.claimMain()
+                player.play()
+            }
         }
         Log.i(
             TAG,

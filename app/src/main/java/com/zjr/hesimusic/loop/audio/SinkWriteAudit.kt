@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
 object SinkWriteAudit {
 
     private val gateViolations = AtomicLong(0L)
+    private val blocked = AtomicLong(0L)
 
     @Volatile
     private var lastGateSink: String? = null
@@ -27,7 +28,11 @@ object SinkWriteAudit {
     @Volatile
     private var lastGateAtMs: Long = 0L
 
-    /** 声音真正写进 delegate 前调用:断言当前闸门属主 = 本 sink 的属主。 */
+    /**
+     * 声音真正写进 delegate 前调用:断言当前闸门属主 = 本 sink 的属主。
+     *
+     * @return true = 允许写;false = 属主不符,**调用方必须丢弃本 buffer**并让 sink 侧 pause。
+     */
     fun onWrite(
         sink: String,
         expected: AudioOutputGate.Owner?,
@@ -37,11 +42,12 @@ object SinkWriteAudit {
         channels: Int,
         bytesPerFrame: Int,
         source: String,
-    ) {
+    ): Boolean {
         if (expected != null) {
             val actual = AudioOutputGate.owner
             if (actual != expected) {
                 gateViolations.incrementAndGet()
+                blocked.incrementAndGet()
                 lastGateSink = sink
                 lastGateExpected = expected.name
                 lastGateActual = actual?.name ?: "null"
@@ -50,18 +56,21 @@ object SinkWriteAudit {
                 runCatching {
                     Log.w(
                         "LoopInvariant",
-                        "gate-violation sink=" + sink + " expected=" + expected.name +
+                        "gate-blocked sink=" + sink + " expected=" + expected.name +
                             " actual=" + lastGateActual + " source=" + source +
                             " pos=" + (presentationTimeUs / 1000L) + "ms",
                     )
                 }
+                return false
             }
         }
         DuplicateWriteDetector.onBuffer(sink, buffer, presentationTimeUs, sampleRate, channels, bytesPerFrame)
+        return true
     }
 
     fun snapshot(): Map<String, Any?> = linkedMapOf(
         "gateViolations" to gateViolations.get(),
+        "blocked" to blocked.get(),
         "lastGateSink" to lastGateSink,
         "lastGateExpected" to lastGateExpected,
         "lastGateActual" to lastGateActual,
@@ -71,6 +80,7 @@ object SinkWriteAudit {
 
     fun resetForTest() {
         gateViolations.set(0L)
+        blocked.set(0L)
         lastGateSink = null
         lastGateExpected = null
         lastGateActual = null

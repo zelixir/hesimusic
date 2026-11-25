@@ -23,4 +23,10 @@ interface DebugAudioSink {
 
     /** 把 tap 直接设到该 sink 自己的 controller;返回是否已打开。 */
     fun applyDebugTap(file: File?): Boolean = false
+
+    /** 该 sink 创建时接线的闸门属主(诊断用)。 */
+    fun debugGateOwner(): String? = null
+
+    /** 抢占时尽力丢掉 delegate 未播缓冲(主线程调用,内部自行兜异常)。 */
+    fun debugFlush() {}
 }

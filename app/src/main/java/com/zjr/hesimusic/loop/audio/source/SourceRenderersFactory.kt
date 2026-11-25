@@ -107,7 +107,7 @@ class TapAudioSink(
     ): Boolean {
         handledBuffers += 1L
         // issue 00035:写入层重复/回读检测(只读 buffer,不改变位置)。
-        com.zjr.hesimusic.loop.audio.SinkWriteAudit.onWrite(
+        val allowed = com.zjr.hesimusic.loop.audio.SinkWriteAudit.onWrite(
             sink = "SOURCE",
             expected = gateOwner,
             buffer = buffer,
@@ -117,6 +117,12 @@ class TapAudioSink(
             bytesPerFrame = tapBytesPerFrame,
             source = "input",
         )
+        if (!allowed) {
+            // 闸门不符:丢弃本 buffer(标记消费),sink 侧暂停,不写 tap。
+            buffer.position(buffer.limit())
+            runCatching { pause() }
+            return true
+        }
         if (buffer.hasRemaining()) {
             // 00023 后续的分段计时：seek 请求 → 首个 PCM 进 sink（数据侧终点）。
             LoopPreviewDebugBridge.seekStages.noteFirstBuffer()
@@ -274,6 +280,12 @@ class TapAudioSink(
 
     override fun debugWrittenFrames(): Long = outputFrames.get()
 
+    override fun debugGateOwner(): String? = gateOwner?.name
+
+    override fun debugFlush() {
+        runCatching { flush() }
+    }
+
     override fun debugTapActive(): Boolean = controller.isTapActive
 
     override fun debugTapBytes(): Long = controller.tapBytesWritten
@@ -323,6 +335,13 @@ class SourceRenderersFactory(
             .setEnableAudioTrackPlaybackParams(playbackParams)
             .build()
         val sink = TapAudioSink(delegate, controller, gateOwner)
+        runCatching {
+            android.util.Log.i(
+                "LoopSink",
+                "created sink=TapAudioSink gateOwner=" + (gateOwner?.name ?: "null") +
+                    " factory=SourceRenderersFactory",
+            )
+        }
         onAudioSinkCreated?.invoke(sink)
         return sink
     }

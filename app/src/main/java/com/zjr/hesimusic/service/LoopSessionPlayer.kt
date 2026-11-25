@@ -97,8 +97,16 @@ class LoopSessionPlayer(
         // 暂停态换源后协调器会把播放器 stop 到 IDLE（防预填写帧）；用户真正 play 时
         // ExoPlayer 的 play() 不会自动 prepare，必须在这里补一次，否则会停在 IDLE。
         if (playbackState == Player.STATE_IDLE) super.prepare()
+        // issue 00035:起播即持有出声权,不能等 onIsPlayingChanged(出声之后)再 claim。
+        com.zjr.hesimusic.service.AudioOutputGate.claimMain()
         LoopSourcePauseGate.resume()
         super.play()
+    }
+
+    override fun prepare() {
+        super.prepare()
+        // 主播放 prepare 也可能是"即将出声"的入口;先声明,避免 sink 先写、闸门后到。
+        com.zjr.hesimusic.service.AudioOutputGate.claimMain()
     }
 
     override fun pause() {

@@ -53,6 +53,9 @@ class LoopAudioSink(
     /** issue 00035:该 sink 累计消费/写出的帧数(两路同时 >0 = 双路发声)。 */
     private val totalWrittenFrames = java.util.concurrent.atomic.AtomicLong(0L)
 
+    /** 最近一次 writeToDelegate 是否因闸门不符被丢弃(调用方据此跳过 tap)。 */
+    private var lastWriteBlocked: Boolean = false
+
     @Volatile
     private var pcmIsFloat: Boolean = false
 
@@ -207,7 +210,7 @@ class LoopAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
-        SinkWriteAudit.onWrite(
+        val allowed = SinkWriteAudit.onWrite(
             sink = "M3",
             expected = gateOwner,
             buffer = buffer,
@@ -217,6 +220,12 @@ class LoopAudioSink(
             bytesPerFrame = bytesPerFrame,
             source = "input",
         )
+        if (!allowed) {
+            // 闸门不符:丢弃本 buffer(标记消费),并让 sink 侧立刻停住。
+            buffer.position(buffer.limit())
+            runCatching { pause() }
+            return true
+        }
         val before = buffer.position()
         val result = handleBufferInner(buffer, presentationTimeUs, encodedAccessUnitCount)
         val bytes = (buffer.position() - before).coerceAtLeast(0)
@@ -228,6 +237,12 @@ class LoopAudioSink(
 
     override fun debugWrittenFrames(): Long = totalWrittenFrames.get()
 
+    override fun debugGateOwner(): String? = gateOwner?.name
+
+    override fun debugFlush() {
+        runCatching { flush() }
+    }
+
     /**
      * issue 00035 P0:所有直写 delegate 的路径(输入/重放/seam)统一走这里,
      * 保证计数 + 闸门断言 + 重复检测不遗漏。
@@ -237,7 +252,8 @@ class LoopAudioSink(
         presentationTimeUs: Long,
         source: String,
     ): Boolean {
-        SinkWriteAudit.onWrite(
+        lastWriteBlocked = false
+        val allowed = SinkWriteAudit.onWrite(
             sink = "M3",
             expected = gateOwner,
             buffer = buffer,
@@ -247,6 +263,12 @@ class LoopAudioSink(
             bytesPerFrame = bytesPerFrame,
             source = source,
         )
+        if (!allowed) {
+            lastWriteBlocked = true
+            buffer.position(buffer.limit())
+            runCatching { pause() }
+            return true
+        }
         val before = buffer.position()
         val accepted = super.handleBuffer(buffer, presentationTimeUs, 1)
         val written = (buffer.position() - before).coerceAtLeast(0)
@@ -695,13 +717,15 @@ class LoopAudioSink(
         }
         val consumed = slice.position() - before
         if (consumed > 0) {
-            controller.tapPcm(slice, before, consumed)
+            if (!lastWriteBlocked) {
+                controller.tapPcm(slice, before, consumed)
+                seamBuffer?.noteOutput(
+                    usToFrameFloor(pts),
+                    (consumed / bytesPerFrame).toLong(),
+                )
+            }
             lastDelegatePtsUs = pts + outputStreamOffsetUs + seamPtsBiasUs
             lastDelegateMediaPtsUs = pts
-            seamBuffer?.noteOutput(
-                usToFrameFloor(pts),
-                (consumed / bytesPerFrame).toLong(),
-            )
             pending.offset += consumed
         }
         if (pending.offset >= pending.data.size) {
@@ -811,11 +835,13 @@ class LoopAudioSink(
         if (after > before) {
             lastDelegatePtsUs = mediaPtsUs + outputStreamOffsetUs + seamPtsBiasUs
             lastDelegateMediaPtsUs = mediaPtsUs
-            controller.tapPcm(buffer, before, after - before)
-            seamBuffer?.noteOutput(
-                usToFrameFloor(mediaPtsUs),
-                ((after - before) / bytesPerFrame).toLong(),
-            )
+            if (!lastWriteBlocked) {
+                controller.tapPcm(buffer, before, after - before)
+                seamBuffer?.noteOutput(
+                    usToFrameFloor(mediaPtsUs),
+                    ((after - before) / bytesPerFrame).toLong(),
+                )
+            }
         }
         if (after < end) {
             val remain = ByteArray(end - after)
@@ -1327,7 +1353,9 @@ class LoopAudioSink(
             lastDelegatePtsUs = delegatePtsUs
             stuckReplayAttempts = 0
             stuckReplaySinceNanos = 0L
-            controller.tapPcm(bb, before, consumed)
+            if (!lastWriteBlocked) {
+                controller.tapPcm(bb, before, consumed)
+            }
             // 逐次上报已消费字节，让引擎位置/接缝打点与 delegate 实际进度一致。
             engine.onReplayChunkConsumed(consumed)
         }

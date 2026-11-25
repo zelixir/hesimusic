@@ -31,6 +31,13 @@ class LoopRenderersFactory(
             .setEnableAudioTrackPlaybackParams(playbackParams)
             .build()
         val sink = LoopAudioSink(controller, delegate, gateOwner)
+        runCatching {
+            android.util.Log.i(
+                "LoopSink",
+                "created sink=LoopAudioSink gateOwner=" + (gateOwner?.name ?: "null") +
+                    " factory=LoopRenderersFactory",
+            )
+        }
         onAudioSinkCreated?.invoke(sink)
         return sink
     }

@@ -218,6 +218,7 @@ class MusicService : MediaSessionService() {
                         // Set media items
                         player.setMediaItems(mediaItems)
                         player.prepare()
+                        com.zjr.hesimusic.service.AudioOutputGate.claimMain()
                         
                         // Find the correct index using song ID (more reliable than saved index when shuffle was enabled)
                         var targetIndex = savedIndex
@@ -265,6 +266,7 @@ class MusicService : MediaSessionService() {
                 if (externalPlayRequestedDuringRestore && !player.playWhenReady) {
                     // 外部请求的 play 可能被 restore 自身的状态写入抹掉：最后再补一次。
                     Log.i(TAG, "restorePlaybackState: re-apply external play request")
+                    com.zjr.hesimusic.service.AudioOutputGate.claimMain()
                     player.play()
                 }
                 externalPlayRequestedDuringRestore = false
@@ -521,6 +523,12 @@ class MusicService : MediaSessionService() {
             sessionPlayer.pause()
         } catch (t: Throwable) {
             Log.w(TAG, "pause main for exclusivity failed", t)
+        }
+        // 抢占方要求"不只是 pause":把主 sink 未播缓冲也丢掉,避免 pause 后仍排空叠音。
+        runCatching {
+            com.zjr.hesimusic.loop.audio.AudioSinkRegistry.flushOwner(
+                com.zjr.hesimusic.loop.audio.AudioSinkRegistry.MAIN_OWNER_NAME,
+            )
         }
     }
 

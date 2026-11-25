@@ -865,6 +865,8 @@ class PreviewPlayer @Inject constructor(
             } catch (t: Throwable) {
                 Log.w(TAG, "preempt pause failed", t)
             }
+            // 被抢占:丢掉旧 sink 未播缓冲,不给"pause 后还在排空"留窗口。
+            currentSink?.let { sink -> flushSinkOnPlaybackThread(p, sink, 150L) }
             _isPlaying.value = false
         }
         noteOutputPreempted("another source claimed the output")

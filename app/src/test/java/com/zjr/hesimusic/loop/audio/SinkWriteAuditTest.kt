@@ -30,7 +30,7 @@ class SinkWriteAuditTest {
     @Test
     fun expectedPreviewButMainOwnsCountsViolation() {
         AudioOutputGate.claimMain()
-        SinkWriteAudit.onWrite(
+        val allowed = SinkWriteAudit.onWrite(
             "M3",
             AudioOutputGate.Owner.PREVIEW,
             pcm(),
@@ -40,8 +40,10 @@ class SinkWriteAuditTest {
             4,
             "input",
         )
+        assertTrue("闸门不符必须阻断", !allowed)
         val snap = SinkWriteAudit.snapshot()
         assertEquals(1L, snap["gateViolations"])
+        assertEquals(1L, snap["blocked"])
         assertEquals("M3", snap["lastGateSink"])
         assertEquals("PREVIEW", snap["lastGateExpected"])
         assertEquals("MAIN", snap["lastGateActual"])
@@ -50,7 +52,7 @@ class SinkWriteAuditTest {
     @Test
     fun matchingOwnerDoesNotCount() {
         AudioOutputGate.claimMain()
-        SinkWriteAudit.onWrite(
+        val allowed = SinkWriteAudit.onWrite(
             "M3",
             AudioOutputGate.Owner.MAIN,
             pcm(),
@@ -60,7 +62,40 @@ class SinkWriteAuditTest {
             4,
             "input",
         )
+        assertTrue("属主匹配必须放行", allowed)
         assertEquals(0L, SinkWriteAudit.snapshot()["gateViolations"])
+        assertEquals(0L, SinkWriteAudit.snapshot()["blocked"])
+    }
+
+    @Test
+    fun nullOwnerBlocksUntilClaimed() {
+        // 现场形状:actual=null(主播放没 claim),写入必须被丢弃。
+        val blocked = SinkWriteAudit.onWrite(
+            "M3",
+            AudioOutputGate.Owner.MAIN,
+            pcm(),
+            0L,
+            44_100,
+            2,
+            4,
+            "input",
+        )
+        assertTrue(!blocked)
+        assertEquals(1L, SinkWriteAudit.snapshot()["blocked"])
+
+        AudioOutputGate.claimMain()
+        val allowed = SinkWriteAudit.onWrite(
+            "M3",
+            AudioOutputGate.Owner.MAIN,
+            pcm(),
+            0L,
+            44_100,
+            2,
+            4,
+            "input",
+        )
+        assertTrue(allowed)
+        assertEquals(1L, SinkWriteAudit.snapshot()["blocked"])
     }
 
     @Test
