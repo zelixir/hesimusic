@@ -37,6 +37,14 @@ class LoopAudioSinkTest {
         return Triple(controller, sink, fake)
     }
 
+    @Test
+    fun `same format configure forwards to delegate only once`() {
+        val (_, sink, fake) = rig()
+        assertEquals(1, fake.configureCalls)
+        sink.configure(PcmTestSupport.format(), 4096, null)
+        assertEquals("相同 Format 不能重建 AudioTrack", 1, fake.configureCalls)
+    }
+
     private fun feedFully(sink: LoopAudioSink, buffer: ByteBuffer, ptsUs: Long): Boolean {
         var guard = 0
         while (guard++ < 20_000) {

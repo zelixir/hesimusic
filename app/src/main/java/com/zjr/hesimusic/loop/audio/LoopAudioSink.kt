@@ -175,13 +175,36 @@ class LoopAudioSink(
 
     // ------------------------------------------------------------------ AudioSink
 
+    private var lastConfiguredFormat: Format? = null
+    private var lastConfiguredBufferSize: Int = -1
+    private var lastConfiguredChannelConfig: IntArray? = null
+
     override fun configure(format: Format, bufferSize: Int, audioTrackChannelConfig: IntArray?) {
         val bpf = bytesPerFrameOf(format)
+        val sameFormat = configured &&
+            lastConfiguredFormat == format &&
+            lastConfiguredBufferSize == bufferSize &&
+            ((lastConfiguredChannelConfig == null && audioTrackChannelConfig == null) ||
+                (lastConfiguredChannelConfig != null && audioTrackChannelConfig != null &&
+                    lastConfiguredChannelConfig!!.contentEquals(audioTrackChannelConfig)))
         sampleRate = format.sampleRate.coerceAtLeast(1)
         channelCount = format.channelCount.coerceAtLeast(1)
         bytesPerFrame = bpf
         pcmIsFloat = format.pcmEncoding == C.ENCODING_PCM_FLOAT
         configured = sampleRate > 0 && channelCount > 0 && bpf > 0
+        if (sameFormat) {
+            // 1s 分块路径每块都会上报同一个 Format:只刷新 window,不再重建 AudioTrack。
+            observedWindow = controller.window
+            engine.setWindow(controller.window)
+            runCatching {
+                Log.d(
+                    "LoopSinkConfigure",
+                    "LoopSinkConfigure sr=" + sampleRate + " ch=" + channelCount +
+                        " fmt=" + format.pcmEncoding + " forwarded=false",
+                )
+            }
+            return
+        }
         released = false
         disabled = false
         // 注意：不要在这里重置 outputStreamOffsetUs。
@@ -205,6 +228,16 @@ class LoopAudioSink(
         controller.onFormatConfigured(sampleRate, channelCount, bpf, pcmIsFloat)
         observedWindow = controller.window
         engine.setWindow(controller.window)
+        lastConfiguredFormat = format
+        lastConfiguredBufferSize = bufferSize
+        lastConfiguredChannelConfig = audioTrackChannelConfig?.copyOf()
+        runCatching {
+            Log.d(
+                "LoopSinkConfigure",
+                "LoopSinkConfigure sr=" + sampleRate + " ch=" + channelCount +
+                    " fmt=" + format.pcmEncoding + " forwarded=true",
+            )
+        }
         super.configure(format, bufferSize, audioTrackChannelConfig)
     }
 
