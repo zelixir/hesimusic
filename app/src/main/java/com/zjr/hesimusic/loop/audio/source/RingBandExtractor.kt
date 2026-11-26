@@ -14,6 +14,7 @@ import androidx.media3.extractor.SeekPoint
 import androidx.media3.extractor.TrackOutput
 import com.zjr.hesimusic.core.invariants.LoopInvariantProbes
 import com.zjr.hesimusic.loop.LoopPhase
+import com.zjr.hesimusic.loop.audio.SeamJumpMeter
 import java.io.IOException
 
 /**
@@ -232,6 +233,23 @@ class RingBandExtractor(
             lastEmitClockMs = -1L
             return Extractor.RESULT_CONTINUE
         }
+        // issue 00035 接缝层指标:环带读取块结尾越过 B 时记成接缝(只读,不改 offset/PTS)。
+        val bandSeamAtEnd = result.offsetFrames != Long.MIN_VALUE &&
+            timeline.loopFrames > 0L &&
+            result.offsetFrames + result.frames >= timeline.loopFrames
+        SeamJumpMeter.onBytes(
+            key = reader,
+            data = result.data,
+            frames = result.frames,
+            sampleRate = timeline.sampleRate,
+            channels = timeline.channels,
+            bytesPerFrame = timeline.bytesPerFrame,
+            ptsUs = result.ptsUs,
+            source = "band",
+            expectedJumpUs = 0L,
+            seamAtStart = false,
+            seamAtEnd = bandSeamAtEnd,
+        )
         val data = ParsableByteArray(result.data)
         track.sampleData(data, result.data.size)
         track.sampleMetadata(result.ptsUs, C.BUFFER_FLAG_KEY_FRAME, result.data.size, 0, null)

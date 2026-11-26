@@ -396,6 +396,9 @@ function stateFingerprint(s: State): string {
 // 主流程
 // ---------------------------------------------------------------------------
 
+/** 用户的正式机:只允许升级 app,禁止任何场景(会改设置/清数据/调节可见状态)。 */
+const USER_DEVICE_SERIALS = new Set(["e95221d0"]);
+
 const UI_SCENARIOS = new Set([6, 7, 9, 10, 11, 15, 16, 18, 20, 21, 22, 23, 24, 25, 26, 45, 103, 110, 111, 112, 84, 85, 86, 87, 88, 89, 91]);
 
 async function main(): Promise<number> {
@@ -410,6 +413,16 @@ async function main(): Promise<number> {
 
   const adbExe = resolveAdb();
   const device = pickDevice(adbExe, opts.device);
+
+  // 正式机只允许升级 app:任何场景都会安装/清数据/改设置/改可见状态,一律拒绝。
+  // 用户明确要求"不要动我正式机的任何设置,你只允许升级 app"。
+  if (USER_DEVICE_SERIALS.has(device)) {
+    console.error(
+      "拒绝在正式机 " + device + " 上跑场景:该设备只允许升级 app(用户要求,不改任何设置、不清数据)。\n" +
+        "请改用测试机(例如 --device b1e84dad)。",
+    );
+    return 2;
+  }
   const cfg: Cfg = {
     device,
     base: opts.base,

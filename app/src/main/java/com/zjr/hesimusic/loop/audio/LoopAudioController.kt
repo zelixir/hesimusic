@@ -417,6 +417,8 @@ class LoopAudioController @Inject constructor() {
         engine.configure(fmt)
         engine.setWindow(window)
         currentFormat = fmt
+        // issue 00035 后续：每次 configure（换播放器/切候选）从干净的采集缓冲开始。
+        PcmEchoProbe.resetStream(this)
         schedulePreallocation()
         // 预填解码可能先于 sink configure 完成：格式就绪后校验并安装。
         installPendingSeed()
@@ -569,11 +571,34 @@ class LoopAudioController @Inject constructor() {
         get() = synchronized(tapLock) { tapFailed }
 
     /** 把 audio sink 在 delegate 前看到的一段 PCM 写入 tap（offset/length 相对 buffer 绝对位置）。 */
-    internal fun tapPcm(buffer: ByteBuffer, offset: Int, length: Int): Int {
+    internal fun tapPcm(
+        buffer: ByteBuffer,
+        offset: Int,
+        length: Int,
+        captureEcho: Boolean = true,
+    ): Int {
         if (length <= 0) return 0
+        val limit = buffer.limit()
+        val safeOffset = offset.coerceIn(0, limit)
+        val safeLength = minOf(length, limit - safeOffset)
+        if (safeLength <= 0) return 0
+        // issue 00035 后续：输出侧自相关探针（debug 默认开启，release 不编译 debug 初始化）。
+        // 只读 buffer、只写进程内环形缓冲，不改变 position/limit/播放行为。
+        val captureFormat = currentFormat
+        if (captureEcho && captureFormat != null) {
+            PcmEchoProbe.capture(
+                this,
+                buffer,
+                safeOffset,
+                safeLength,
+                captureFormat.sampleRate,
+                captureFormat.channelCount,
+                captureFormat.bytesPerFrame,
+                captureFormat.pcmIsFloat,
+            )
+        }
         synchronized(tapLock) {
             val out = tapOut
-            val limit = buffer.limit()
             if (tapLogCount < 3L || System.currentTimeMillis() - lastTapLogMs >= 1_000L) {
                 tapLogCount += 1L
                 lastTapLogMs = System.currentTimeMillis()
@@ -585,10 +610,6 @@ class LoopAudioController @Inject constructor() {
             }
             if (out == null) return 0
             if (tapFailed) return 0
-            if (offset < 0 || length <= 0) return 0
-            val safeOffset = offset.coerceIn(0, limit)
-            val safeLength = minOf(length, limit - safeOffset)
-            if (safeLength <= 0) return 0
             val data = ByteArray(safeLength)
             val dup = buffer.duplicate()
             dup.position(safeOffset)

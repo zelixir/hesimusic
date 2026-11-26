@@ -195,6 +195,13 @@ class LoopingPcmExtractor(
         if (samples == 1L || samples % 100L == 0L) {
             logger("extractor read n=" + samples + " bytes=" + result.data.size + " ptsUs=" + result.ptsUs)
         }
+        if (samples == 1L || samples % 20L == 0L) {
+            logger(
+                "LoopDupTrace extractor sample=" + samples + " pts=" + result.ptsUs +
+                    " frames=" + framesValid + " block=" + core.currentBlockIndex() +
+                    " cursor=" + core.currentFrame(),
+            )
+        }
         return Extractor.RESULT_CONTINUE
     }
 

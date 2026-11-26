@@ -1,6 +1,7 @@
 package com.zjr.hesimusic.loop.audio.source
 
 import com.zjr.hesimusic.loop.analysis.Pcm16Frames
+import com.zjr.hesimusic.loop.audio.SeamJumpMeter
 
 /**
  * 循环 PCM 数据源核心（纯 JVM，不依赖 Android / Media3）。
@@ -53,6 +54,13 @@ class LoopingPcmSourceCore(
     private var released: Boolean = false
     private var lastCacheLogMs: Long = 0L
 
+    /** seek/skip 后待报告给 Media3 的 discontinuity 位置;NO_DISCONTINUITY = 无。 */
+    private var pendingDiscontinuityUs: Long = NO_DISCONTINUITY
+
+    /** issue 00035 179ms 回声定位:源侧已发出的 PTS 末尾/块边界(只读日志)。 */
+    private var traceLastEndPtsUs: Long = Long.MIN_VALUE
+    private var traceLastBlock: Int = -1
+
     /** 最近一次 seek 的对外时间目标（诊断）。 */
     @Volatile
     var lastSeekUs: Long = 0L
@@ -84,6 +92,19 @@ class LoopingPcmSourceCore(
 
     /** 实际 read 出去的累计帧数（seek 不重置；tap seam 口径）。 */
     fun totalReadFrames(): Long = synchronized(lock) { totalReadFrames }
+
+    /**
+     * media3 标准 discontinuity:seek/skip 后**第一次**调用返回目标 us,并清除标志;
+     * 未 seek 时返回 [NO_DISCONTINUITY]。MediaPeriod.readDiscontinuity 直接转发。
+     */
+    fun takeDiscontinuityUs(): Long = synchronized(lock) {
+        val v = pendingDiscontinuityUs
+        pendingDiscontinuityUs = NO_DISCONTINUITY
+        if (v != NO_DISCONTINUITY) {
+            logger("LoopSeek discontinuity=reported pos=" + v + "us")
+        }
+        v
+    }
 
     fun skippedBlocks(): Long = synchronized(lock) { skippedBlockCount }
 
@@ -163,6 +184,26 @@ class LoopingPcmSourceCore(
         if (frames <= 0) return null
 
         val pts = ptsBaseUs + framesToUs(emittedFrames)
+        val endPts = pts + framesToUs(frames.toLong())
+        // issue 00035:源侧重叠/块边界定位(只观测)。179ms 副本若来自源,这里会先出现 overlap。
+        if (traceLastBlock != block.index) {
+            logger(
+                "LoopDupTrace block-boundary from=" + traceLastBlock + " to=" + block.index +
+                    " frame=" + nextFrame + " pts=" + pts + " frames=" + frames,
+            )
+            traceLastBlock = block.index
+        }
+        if (traceLastEndPtsUs != Long.MIN_VALUE) {
+            val overlapUs = traceLastEndPtsUs - pts
+            if (overlapUs >= 20_000L) {
+                logger(
+                    "LoopDupTrace source-overlap overlap=" + (overlapUs / 1000L) + "ms" +
+                        " prevEnd=" + traceLastEndPtsUs + " newStart=" + pts +
+                        " block=" + block.index + " frames=" + frames,
+                )
+            }
+        }
+        if (endPts > traceLastEndPtsUs) traceLastEndPtsUs = endPts
         val startBytes = offset * timeline.bytesPerFrame
         val byteLength = frames * timeline.bytesPerFrame
         val data = block.data.copyOfRange(startBytes, startBytes + byteLength)
@@ -181,6 +222,21 @@ class LoopingPcmSourceCore(
                 logger("LoopPcmSource seam outFrames=" + seamOutFrames)
                 onSeamOutputFrames?.invoke(seamOutFrames)
             }
+            // issue 00035 接缝层指标:本块结尾越过 B 时把这一块(含结尾)记成接缝起点,
+            // 下一块就是 A 内容。只读,不改 cursor/PTS(enabled=false 时是一次 volatile 读)。
+            SeamJumpMeter.onBytes(
+                key = this,
+                data = data,
+                frames = frames,
+                sampleRate = timeline.sampleRate,
+                channels = timeline.channels,
+                bytesPerFrame = timeline.bytesPerFrame,
+                ptsUs = pts,
+                source = "read",
+                expectedJumpUs = 0L,
+                seamAtStart = false,
+                seamAtEnd = rawNext >= timeline.bFrame,
+            )
         }
         ReadResult(frames = frames, ptsUs = pts, data = data)
     }
@@ -204,6 +260,10 @@ class LoopingPcmSourceCore(
         cache.playheadBlock = block
         cache.retryFailed(block)
         cache.trimToBudget(block)
+        pendingDiscontinuityUs = t
+        // seek 后是新的时间轴:重置源侧重叠基线,避免把正常 seek 报成 overlap。
+        traceLastEndPtsUs = Long.MIN_VALUE
+        traceLastBlock = -1
         t
     }
 
@@ -291,6 +351,7 @@ class LoopingPcmSourceCore(
         emittedFrames += step
         nextFrame = timeline.normalizeFrame(nextFrame + step)
         cache.trimToBudget(timeline.blockIndexForFrame(nextFrame))
+        pendingDiscontinuityUs = positionUs
         step.toInt()
     }
 
@@ -455,6 +516,9 @@ class LoopingPcmSourceCore(
         frames * 1_000_000L / timeline.sampleRate
 
     companion object {
+        /** 没有待报告的 discontinuity(media3 侧转成 C.TIME_UNSET)。 */
+        const val NO_DISCONTINUITY: Long = Long.MIN_VALUE
+
         /** 当前 + 预取块预算（SOURCE 路径显式传 6）。 */
         const val DEFAULT_PREFETCH_BLOCKS: Int = 2
 

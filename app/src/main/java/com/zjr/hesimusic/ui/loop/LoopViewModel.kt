@@ -519,6 +519,62 @@ class LoopViewModel @Inject constructor(
     })
 
     init {
+        // debug HTTP /debug/candidate + /debug/ui(正式 ViewModel 路径,不伪造点击)。
+        LoopUiDebugHooks.selectCandidate = { index ->
+            val ready = _pageState.value as? LoopPageState.Ready
+            if (ready != null && index in ready.candidates.indices) {
+                applyCandidate(index)
+                true
+            } else {
+                false
+            }
+        }
+        LoopUiDebugHooks.uiSnapshot = {
+            val state = _pageState.value
+            val ready = state as? LoopPageState.Ready
+            val selected0 = ready?.selectedCandidate ?: -1
+            linkedMapOf<String, Any?>(
+                "candidatesCount" to (ready?.candidates?.size ?: 0),
+                "selectedIndex" to (if (selected0 >= 0) selected0 + 1 else -1),
+                "mode" to ready?.mode?.name,
+                "sourceMode" to (ready?.sourceMode ?: false),
+                "prepared" to previewPlayer.isPrepared,
+                "isPlaying" to previewPlayer.isPlaying.value,
+                "positionMs" to (ready?.positionMs ?: 0L),
+                "aMs" to (ready?.aMs ?: 0L),
+                "bMs" to (ready?.bMs ?: 0L),
+            )
+        }
+        LoopUiDebugHooks.setMode = { name ->
+            val mode = PreviewMode.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            if (mode != null) {
+                setMode(mode)
+                true
+            } else {
+                false
+            }
+        }
+        LoopUiDebugHooks.previewPlay = { play ->
+            val ready = _pageState.value as? LoopPageState.Ready
+            if (ready == null) {
+                false
+            } else {
+                val playingNow = ready.playback is PlaybackState.Playing ||
+                    ready.playback is PlaybackState.AwaitingPrefill ||
+                    previewPlayer.isPlaying.value
+                val want = play ?: !playingNow
+                if (want != playingNow) togglePlay()
+                true
+            }
+        }
+        LoopUiDebugHooks.previewStop = {
+            if (_pageState.value is LoopPageState.Ready) {
+                stopPreview()
+                true
+            } else {
+                false
+            }
+        }
         viewModelScope.launch {
             analysisManager.state.collect { state -> handleAnalysisState(state) }
         }
@@ -1322,6 +1378,11 @@ class LoopViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        LoopUiDebugHooks.selectCandidate = null
+        LoopUiDebugHooks.uiSnapshot = null
+        LoopUiDebugHooks.setMode = null
+        LoopUiDebugHooks.previewPlay = null
+        LoopUiDebugHooks.previewStop = null
         cancelPrefillInternal()
         clearPreparing()
         previewPlayer.release()

@@ -107,6 +107,7 @@ class PcmResidentRangeProvider(
 
     // ------------------------------------------------------------------ 解码
 
+    @Synchronized
     private fun decodeInternal(startUs: Long, endUs: Long, allowShort: Boolean): Pcm16Segment {
         synchronized(lock) {
             if (released) throw IllegalStateException("resident decoder released")
@@ -121,6 +122,8 @@ class PcmResidentRangeProvider(
             if (wantFrames <= 0L) {
                 return Pcm16Segment(ByteArray(0), outputSampleRate, outputChannels, 0L)
             }
+            PcmSegmentCache.get(path, outputSampleRate, outputChannels, startUs, endUs, allowShort)
+                ?.let { return it }
             ensureSession()
             if (!canContinueFrom(startFrame)) seekTo(startFrame)
             decodeCount += 1L
@@ -179,7 +182,17 @@ class PcmResidentRangeProvider(
                         " startFrame=" + startFrame + " eos=" + outputDone,
                 )
             }
-            return Pcm16Segment(out, outputSampleRate, outputChannels, wantFrames)
+            val result = Pcm16Segment(out, outputSampleRate, outputChannels, wantFrames)
+            PcmSegmentCache.put(
+                path,
+                outputSampleRate,
+                outputChannels,
+                startUs,
+                endUs,
+                allowShort,
+                result,
+            )
+            return result
         } catch (t: Throwable) {
             // 会话出错后下一次请求重新打开；避免半坏状态被复用。
             synchronized(lock) { closeNativeLocked() }

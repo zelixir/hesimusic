@@ -825,6 +825,21 @@ private fun ResultContent(
         }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+            // issue 00035:debug/v2 的实时指标(默认折叠,不遮挡波形/候选)。
+            // 带候选上下文:面板/探针按候选分别记账,才能对账"#3 触发 / #1 不触发"。
+            LoopRealtimeMeterHook.content?.invoke(
+                LoopMeterContext(
+                    candidateIndex = selectedCandidate,
+                    candidateCount = candidates.size,
+                    mode = mode.name,
+                    aMs = aMs,
+                    bMs = bMs,
+                    playing = playingIntent,
+                    sourceMode = state.sourceMode,
+                ),
+            )
+            // issue 00035 接缝层:每次 B→A 跳变的剖面(pts 缺口/click/能量/相似度/回声峰)。
+            SeamJumpPanelHook.content?.invoke()
         } // 内容区结束
 
         // 底部动作区固定在首屏（不随内容滚动）：

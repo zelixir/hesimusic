@@ -326,7 +326,7 @@ class LoopEntryPrewarmer @Inject constructor(
         )
         if (!timeline.wholeTimeline) return PreludeOutcome(skipReason = "no-whole-timeline")
         if (timeline.aFrame <= 0L) return PreludeOutcome(skipReason = "no-prelude")
-        val provider = PcmResidentRangeProvider(
+        val provider = com.zjr.hesimusic.loop.audio.source.PcmResidentProviderPool.acquire(
             path = request.filePath,
             expectedSampleRate = timeline.sampleRate,
             expectedChannels = timeline.channels,

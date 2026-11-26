@@ -108,6 +108,9 @@ class LoopAudioSink(
     /** 最近一次成功交给 delegate 的起始媒体 PTS（含 offset 域）；用于拒绝倒退重放。 */
     private var lastDelegatePtsUs: Long = Long.MIN_VALUE
 
+    /** issue 00035 接缝层指标:上一块写入来源(input/source/replay),用来定位重放第一块。 */
+    private var lastMeterSource: String? = null
+
     /** 同一次写入的**媒体域** PTS；A-055 比较 configure 前后连续性时不受 offset 变化影响。 */
     private var lastDelegateMediaPtsUs: Long = Long.MIN_VALUE
 
@@ -253,6 +256,29 @@ class LoopAudioSink(
         source: String,
     ): Boolean {
         lastWriteBlocked = false
+        // issue 00035 接缝层指标:重放第一块 = B→A 跳变(M3′)。只读 buffer、只写进程内环形缓冲。
+        val replaySeam = source == "replay" && lastMeterSource != "replay"
+        lastMeterSource = source
+        SeamJumpMeter.onBuffer(
+            key = this,
+            buffer = buffer,
+            sampleRate = sampleRate,
+            channels = channelCount,
+            bytesPerFrame = bytesPerFrame,
+            ptsUs = presentationTimeUs,
+            source = source,
+            expectedJumpUs = -(controller.window?.lengthUs ?: 0L),
+            seamAtStart = replaySeam,
+            seamAtEnd = false,
+        )
+        runCatching {
+            Log.d(
+                "LoopDupTrace",
+                "delegate sink=M3 source=" + source + " ptsUs=" + presentationTimeUs +
+                    " frames=" + (if (bytesPerFrame > 0) buffer.remaining() / bytesPerFrame else 0) +
+                    " pos=" + buffer.position() + "/" + buffer.limit(),
+            )
+        }
         val allowed = SinkWriteAudit.onWrite(
             sink = "M3",
             expected = gateOwner,
@@ -274,6 +300,17 @@ class LoopAudioSink(
         val written = (buffer.position() - before).coerceAtLeast(0)
         if (written > 0 && bytesPerFrame > 0) {
             totalWrittenFrames.addAndGet(written.toLong() / bytesPerFrame)
+            SinkWriteAudit.onConsumed(
+                sink = "M3",
+                buffer = buffer,
+                startOffset = before,
+                consumedBytes = written,
+                presentationTimeUs = presentationTimeUs,
+                sampleRate = sampleRate,
+                channels = channelCount,
+                bytesPerFrame = bytesPerFrame,
+                source = source,
+            )
         }
         return accepted
     }

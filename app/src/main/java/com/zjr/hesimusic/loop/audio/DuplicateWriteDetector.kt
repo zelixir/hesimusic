@@ -32,6 +32,7 @@ object DuplicateWriteDetector {
         val posUs: Long,
         val wallMs: Long,
         val sink: String,
+        val source: String,
     )
 
     private val lock = Any()
@@ -45,6 +46,7 @@ object DuplicateWriteDetector {
     private var lastPosMs: Long = -1L
     private var lastPrevPosMs: Long = -1L
     private var lastSink: String? = null
+    private var lastSource: String? = null
     private var lastAtMs: Long = 0L
 
     private var wrapCount = 0L
@@ -60,9 +62,14 @@ object DuplicateWriteDetector {
         sampleRate: Int,
         channels: Int,
         bytesPerFrame: Int,
+        source: String = "input",
+        startOffset: Int = -1,
+        length: Int = -1,
     ) {
         if (sampleRate <= 0 || channels <= 0 || bytesPerFrame <= 0) return
-        val remaining = buffer.remaining()
+        val start = if (startOffset >= 0) startOffset.coerceIn(0, buffer.limit()) else buffer.position()
+        val end = if (length >= 0) (start + length).coerceAtMost(buffer.limit()) else buffer.limit()
+        val remaining = (end - start).coerceAtLeast(0)
         if (remaining < bytesPerFrame) return
         val frames = remaining / bytesPerFrame
         val chunkFrames = (sampleRate * CHUNK_MS / 1000L).toInt().coerceAtLeast(1)
@@ -70,22 +77,25 @@ object DuplicateWriteDetector {
         var frame = 0
         while (frame < frames) {
             val n = minOf(chunkFrames, frames - frame)
-            val byteOffset = frame * bytesPerFrame
+            val byteOffset = start + frame * bytesPerFrame
             val byteLen = n * bytesPerFrame
             val hash = hashAt(buffer, byteOffset, byteLen)
             val peak = peakAt(buffer, byteOffset, byteLen)
-            val posUs = presentationTimeUs + frame * 1_000_000L / sampleRate
+            // presentationTimeUs 是 buffer 起点;delegate 部分消费后 buffer.position 已前进,
+            // 位置必须加上当前消费偏移,否则每 6ms 会伪造一次回退。
+            val baseFrame = start / bytesPerFrame
+            val posUs = presentationTimeUs + (baseFrame + frame) * 1_000_000L / sampleRate
             if (hash != 0L && peak >= MIN_PEAK) {
-                record(sink, hash, posUs, wallMs)
+                record(sink, source, hash, posUs, wallMs)
             } else {
                 // 静音块仍然维护位置,便于 wrap 检测。
-                trackPosition(sink, posUs, wallMs)
+                trackPosition(sink, source, posUs, wallMs)
             }
             frame += n
         }
     }
 
-    private fun record(sink: String, hash: Long, posUs: Long, wallMs: Long) {
+    private fun record(sink: String, source: String, hash: Long, posUs: Long, wallMs: Long) {
         var duplicateLag = -1L
         var duplicatePrev = -1L
         synchronized(lock) {
@@ -107,10 +117,11 @@ object DuplicateWriteDetector {
                 lastPosMs = posUs / 1000L
                 lastPrevPosMs = duplicatePrev
                 lastSink = sink
+                lastSource = source
                 lastAtMs = wallMs
             }
-            trackPositionLocked(sink, posUs, wallMs)
-            history.addLast(Chunk(hash, posUs, wallMs, sink))
+            trackPositionLocked(sink, source, posUs, wallMs)
+            history.addLast(Chunk(hash, posUs, wallMs, sink, source))
             while (history.size > MAX_HISTORY || (history.peekFirst()?.let { wallMs - it.wallMs > HISTORY_MS } == true)) {
                 history.removeFirst()
             }
@@ -119,24 +130,26 @@ object DuplicateWriteDetector {
             runCatching {
                 Log.w(
                     "LoopDup",
-                    "duplicate write sink=" + sink + " lag=" + duplicateLag + "ms" +
+                    "duplicate write sink=" + sink + " source=" + source +
+                        " lag=" + duplicateLag + "ms" +
                         " pos=" + (posUs / 1000L) + "ms prev=" + duplicatePrev + "ms",
                 )
             }
         }
     }
 
-    private fun trackPosition(sink: String, posUs: Long, wallMs: Long) {
-        synchronized(lock) { trackPositionLocked(sink, posUs, wallMs) }
+    private fun trackPosition(sink: String, source: String, posUs: Long, wallMs: Long) {
+        synchronized(lock) { trackPositionLocked(sink, source, posUs, wallMs) }
     }
 
-    private fun trackPositionLocked(sink: String, posUs: Long, wallMs: Long) {
+    private fun trackPositionLocked(sink: String, source: String, posUs: Long, wallMs: Long) {
         val prev = lastPosUsBySink[sink]
         val prevWall = lastWallMsBySink[sink]
         if (prev != null && prevWall != null && wallMs - prevWall <= 500L &&
             posUs < prev - 50_000L
         ) {
             wrapCount += 1L
+            lastSource = source
             lastWrapFromMs = prev / 1000L
             lastWrapToMs = posUs / 1000L
             lastWrapAtMs = wallMs
@@ -144,7 +157,8 @@ object DuplicateWriteDetector {
             runCatching {
                 Log.w(
                     "LoopDup",
-                    "wrap jump sink=" + sink + " from=" + (prev / 1000L) + "ms to=" + (posUs / 1000L) +
+                    "wrap jump sink=" + sink + " source=" + source +
+                        " from=" + (prev / 1000L) + "ms to=" + (posUs / 1000L) +
                         "ms delta=" + ((posUs - prev) / 1000L) + "ms recent=" + around,
                 )
             }
@@ -162,6 +176,7 @@ object DuplicateWriteDetector {
             "lastPosMs" to lastPosMs,
             "lastPrevPosMs" to lastPrevPosMs,
             "lastSink" to lastSink,
+            "lastSource" to lastSource,
             "lastAtMs" to lastAtMs,
             "wrapCount" to wrapCount,
             "lastWrapFromMs" to lastWrapFromMs,

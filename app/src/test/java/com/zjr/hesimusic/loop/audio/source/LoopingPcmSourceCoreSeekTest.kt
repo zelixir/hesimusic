@@ -113,6 +113,44 @@ class LoopingPcmSourceCoreSeekTest {
     }
 
     @Test
+    fun `seek-first target equals first read PTS`() {
+        val (core, _, tl) = newCore()
+        val targetUs = 5_000_000L
+        core.seekToTimelineUs(targetUs)
+        val first = readFirst(core, tl)
+        assertEquals("seek-first 后首帧 PTS 必须等于目标", targetUs, first.ptsUs)
+    }
+
+    @Test
+    fun `seek reports discontinuity exactly once and keeps PTS contiguous`() {
+        val (core, _, tl) = newCore()
+        readFirst(core, tl)
+        core.seekToTimelineUs(60_000_000L)
+        assertEquals(60_000_000L, core.takeDiscontinuityUs())
+        assertEquals(
+            "第二次必须回到 NO_DISCONTINUITY",
+            LoopingPcmSourceCore.NO_DISCONTINUITY,
+            core.takeDiscontinuityUs(),
+        )
+        val after = readFirst(core, tl)
+        assertEquals(60_000_000L, after.ptsUs)
+    }
+
+    @Test
+    fun `skipToPts reports discontinuity target`() {
+        val (core, _, tl) = newCore()
+        core.seekToTimelineUs(0L)
+        readFirst(core, tl)
+        core.takeDiscontinuityUs()
+        assertTrue(core.skipToPts(5_000_000L) > 0)
+        assertEquals(5_000_000L, core.takeDiscontinuityUs())
+        assertEquals(
+            LoopingPcmSourceCore.NO_DISCONTINUITY,
+            core.takeDiscontinuityUs(),
+        )
+    }
+
+    @Test
     fun `seeking to the same position twice decodes zero extra blocks`() {
         val (core, provider, tl) = newCore()
         core.seekToTimelineUs(10_000_000L)

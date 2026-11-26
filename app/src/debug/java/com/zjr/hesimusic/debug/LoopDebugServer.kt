@@ -212,6 +212,7 @@ object LoopDebugServer {
         started = true
         val app = context.applicationContext
         appContext = app
+        PlaybackConfigMonitor.start(app)
         player = DebugPlayerConnection(app)
         Thread({ acceptLoop() }, "LoopDebugServer").apply { isDaemon = true }.start()
         Log.i(TAG, "debug server starting on $HOST:$PORT")
@@ -516,6 +517,13 @@ object LoopDebugServer {
             method == "POST" && segments == listOf("loop", "exit") -> handleLoopExit()
             method == "POST" && segments == listOf("navigate") -> handleNavigate(body)
             method == "POST" && segments == listOf("debug", "tap") -> handleDebugTap(body)
+            method == "POST" && segments == listOf("debug", "candidate") -> handleDebugCandidate(body)
+            method == "POST" && segments == listOf("debug", "mode") -> handleDebugMode(body)
+            method == "POST" && segments == listOf("debug", "preview-play") -> handleDebugPreviewPlay(body)
+            method == "POST" && segments == listOf("debug", "preview-stop") -> handleDebugPreviewStop()
+            method == "GET" && segments == listOf("debug", "ui") -> handleDebugUi()
+            method == "GET" && segments == listOf("debug", "gate-flush") -> handleGateFlushStatus()
+            method == "POST" && segments == listOf("debug", "gate-flush") -> handleGateFlushSet(body)
             method == "POST" && segments == listOf("debug", "reconnect") -> handleDebugReconnect()
             method == "POST" && segments == listOf("debug", "pcm-compare") -> handlePcmCompare(body)
             method == "POST" && segments == listOf("debug", "decode-range") -> handleDecodeRange(body)
@@ -607,6 +615,10 @@ object LoopDebugServer {
             "duplicateWrite" to com.zjr.hesimusic.loop.audio.DuplicateWriteDetector.snapshot(),
             // issue 00035 P0:sink 写入时闸门属主断言违规计数。
             "gateViolations" to com.zjr.hesimusic.loop.audio.SinkWriteAudit.snapshot(),
+            // issue 00035 后续:输出侧 PCM 自相关(20~300ms 回声峰值/lag、1s 重复、持续时长)。
+            "pcmEcho" to com.zjr.hesimusic.loop.audio.PcmEchoProbe.snapshot(),
+            "pcmRefEcho" to com.zjr.hesimusic.loop.audio.PcmRefEchoProbe.snapshot(),
+            "playbackConfig" to PlaybackConfigMonitor.snapshot(),
             "library" to library,
             "server" to linkedMapOf(
                 "version" to VERSION,
@@ -1694,6 +1706,7 @@ object LoopDebugServer {
         controller.seamSinkRouteEnabled = route
         Log.i(TAG, "debug/seam enable=" + enable + " route=" + route)
         return linkedMapOf(
+            "ok" to true,
             "seamBufferMode" to controller.seamBufferMode.name,
             "seamSinkRouteEnabled" to controller.seamSinkRouteEnabled,
             "windowEligible" to controller.seamWindowEligible,
@@ -1722,6 +1735,8 @@ object LoopDebugServer {
         LoopSourceMode.current = target
         Log.i(TAG, "debug/source-mode on=" + on)
         return linkedMapOf(
+            "ok" to true,
+            "enabled" to on,
             "loopSourceMode" to LoopSourceMode.current.name,
             "note" to "reopen the loop page for it to take effect",
         )
@@ -1954,7 +1969,137 @@ object LoopDebugServer {
             "audibleCount" to sinkStats.count { ((it["framesPerSec"] as? Long) ?: 0L) > 0L },
             "sweptPlayers" to com.zjr.hesimusic.ui.loop.PreviewPlayerRegistry.releasedBySweepCount(),
             "sweptSinks" to com.zjr.hesimusic.loop.audio.AudioSinkRegistry.releasedBySweepCount(),
+            // issue 00035 后续:AudioTrack 层账本(实例/播放头 RTP/写入-播放差),与面板同源。
+            "audioTrack" to com.zjr.hesimusic.debug.AudioTrackProbe.INSTANCE.snapshot(),
         )
+    }
+
+    /** 端点里的 ViewModel 操作必须回主线程(Compose 点击同线程),否则引擎/效果不会真正安装。 */
+    private fun <T> onMainThread(what: String, block: () -> T): T {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result: T? = null
+        var error: Throwable? = null
+        val posted = mainHandler.post {
+            try {
+                result = block()
+            } catch (t: Throwable) {
+                error = t
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) throw HttpError(503, "main handler unavailable")
+        if (!latch.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw HttpError(503, what + " timeout waiting for main thread")
+        }
+        error?.let { throw it }
+        @Suppress("UNCHECKED_CAST")
+        return result as T
+    }
+
+    private fun loopStateSummary(): Map<String, Any?> {
+        val loop = com.zjr.hesimusic.debug.DebugHooks.loopBridge?.snapshot()
+        return linkedMapOf(
+            "loopPath" to loop?.get("loopPath"),
+            "claimed" to loop?.get("claimed"),
+            "engine" to loop?.get("engine"),
+            "positionUs" to loop?.get("positionUs"),
+        )
+    }
+
+    /** POST /debug/candidate {"index": n} —— 1-based,与界面候选列表序号一致。 */
+    private fun handleDebugCandidate(body: JSONObject?): Map<String, Any?> {
+        val index = body?.optInt("index", 0) ?: 0
+        if (index < 1) throw HttpError(400, "index must be >= 1 (1-based)")
+        val select = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.selectCandidate
+            ?: throw HttpError(503, "loop page not active")
+        val ok = onMainThread("candidate") { select(index - 1) }
+        if (!ok) throw HttpError(400, "candidate index out of range: " + index)
+        val ui = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
+            ?: emptyMap<String, Any?>()
+        return linkedMapOf(
+            "ok" to true,
+            "selectedIndex" to index,
+            "aMs" to (ui["aMs"] as? Long ?: 0L),
+            "bMs" to (ui["bMs"] as? Long ?: 0L),
+            "ui" to ui,
+        )
+    }
+
+    /** POST /debug/mode {"mode":"SEAM"} —— 走 ViewModel.setMode,不伪造点击。 */
+    private fun handleDebugMode(body: JSONObject?): Map<String, Any?> {
+        val mode = body?.optString("mode", "")?.trim().orEmpty()
+        if (mode.isEmpty()) throw HttpError(400, "mode required (FULL|LOOP_ONLY|SEAM|FREE)")
+        val set = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.setMode
+            ?: throw HttpError(503, "loop page not active")
+        val ok = onMainThread("mode") { set(mode) }
+        if (!ok) throw HttpError(400, "invalid mode: " + mode)
+        val ui = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
+            ?: emptyMap<String, Any?>()
+        return linkedMapOf(
+            "ok" to true,
+            "mode" to mode.uppercase(),
+            "ui" to ui,
+        ) + loopStateSummary()
+    }
+
+    /** POST /debug/preview-play {play:Boolean} 或 {toggle:true} —— 预览正式播放路径。 */
+    private fun handleDebugPreviewPlay(body: JSONObject?): Map<String, Any?> {
+        val toggle = body?.optBoolean("toggle", false) ?: false
+        val target: Boolean? = if (toggle) {
+            null
+        } else if (body != null && body.has("play")) {
+            body.optBoolean("play", false)
+        } else {
+            throw HttpError(400, "play (Boolean) or toggle=true required")
+        }
+        val hook = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.previewPlay
+            ?: throw HttpError(503, "loop page not active")
+        val ok = onMainThread("preview-play") { hook(target) }
+        if (!ok) throw HttpError(409, "loop page not ready")
+        val ui = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
+            ?: emptyMap<String, Any?>()
+        return linkedMapOf(
+            "ok" to true,
+            "isPlaying" to (ui["isPlaying"] ?: false),
+            "aMs" to (ui["aMs"] ?: 0L),
+            "bMs" to (ui["bMs"] ?: 0L),
+        ) + loopStateSummary()
+    }
+
+    /** POST /debug/preview-stop —— 暂停并回到当前模式起点。 */
+    private fun handleDebugPreviewStop(): Map<String, Any?> {
+        val hook = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.previewStop
+            ?: throw HttpError(503, "loop page not active")
+        val ok = onMainThread("preview-stop") { hook() }
+        if (!ok) throw HttpError(409, "loop page not ready")
+        val ui = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
+            ?: emptyMap<String, Any?>()
+        return linkedMapOf(
+            "ok" to true,
+            "isPlaying" to (ui["isPlaying"] ?: false),
+            "positionMs" to (ui["positionMs"] ?: 0L),
+        ) + loopStateSummary()
+    }
+
+    private fun handleGateFlushStatus(): Map<String, Any?> =
+        com.zjr.hesimusic.service.GateFlushTargets.status(appContext)
+
+    /** POST /debug/gate-flush {enabled:Boolean} —— 运行期切换 claim flush,并返回计数。 */
+    private fun handleGateFlushSet(body: JSONObject?): Map<String, Any?> {
+        if (body == null || !body.has("enabled")) {
+            throw HttpError(400, "enabled (Boolean) required")
+        }
+        com.zjr.hesimusic.service.GateFlushTargets.runtimeOverride =
+            body.optBoolean("enabled", true)
+        return com.zjr.hesimusic.service.GateFlushTargets.status(appContext)
+    }
+
+    /** GET /debug/ui —— route + 当前结果页关键状态。 */
+    private fun handleDebugUi(): Map<String, Any?> {
+        val snapshot = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
+            ?: throw HttpError(503, "loop page not active")
+        return linkedMapOf<String, Any?>("route" to lastRoute) + snapshot
     }
 
     private suspend fun handleDebugTap(body: JSONObject?): Map<String, Any?> {

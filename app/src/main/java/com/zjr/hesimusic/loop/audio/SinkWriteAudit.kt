@@ -64,8 +64,37 @@ object SinkWriteAudit {
                 return false
             }
         }
-        DuplicateWriteDetector.onBuffer(sink, buffer, presentationTimeUs, sampleRate, channels, bytesPerFrame)
         return true
+    }
+
+    /**
+     * delegate **实际消费后**再记录重复指纹(只统计真正写出去的区间)。
+     * 之前是在 super.handleBuffer 之前按整块 buffer 记录,部分消费时会把"未消费的剩余"
+     * 也算成写入,造成同一段被记录两次的假 dup。
+     */
+    fun onConsumed(
+        sink: String,
+        buffer: ByteBuffer,
+        startOffset: Int,
+        consumedBytes: Int,
+        presentationTimeUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        bytesPerFrame: Int,
+        source: String,
+    ) {
+        if (consumedBytes <= 0) return
+        DuplicateWriteDetector.onBuffer(
+            sink = sink,
+            buffer = buffer,
+            presentationTimeUs = presentationTimeUs,
+            sampleRate = sampleRate,
+            channels = channels,
+            bytesPerFrame = bytesPerFrame,
+            source = source,
+            startOffset = startOffset,
+            length = consumedBytes,
+        )
     }
 
     fun snapshot(): Map<String, Any?> = linkedMapOf(

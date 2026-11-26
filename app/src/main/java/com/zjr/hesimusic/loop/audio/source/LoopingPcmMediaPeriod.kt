@@ -249,7 +249,10 @@ class LoopingPcmMediaPeriod(
         // 本实现没有独立的数据队列：seek 已把 cursor 指向新位置；这里无需搬数据。
     }
 
-    override fun readDiscontinuity(): Long = C.TIME_UNSET
+    override fun readDiscontinuity(): Long {
+        val pos = core.takeDiscontinuityUs()
+        return if (pos == LoopingPcmSourceCore.NO_DISCONTINUITY) C.TIME_UNSET else pos
+    }
 
     override fun seekToUs(positionUs: Long): Long {
         val generation = requestGeneration.incrementAndGet()

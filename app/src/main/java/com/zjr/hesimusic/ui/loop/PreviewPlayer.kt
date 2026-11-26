@@ -404,17 +404,18 @@ class PreviewPlayer @Inject constructor(
         if (useSource) {
             _sourceFirstBlockReady.value = false
             val w = window
-            if (w != null && prepareSource(song, w)) {
-                val currentT = if (sourceActive && p.currentPosition > 0L) {
-                    p.currentPosition * 1000L
-                } else {
-                    sourceStartMs(mode) * 1000L
-                }
-                val startT = LoopSourceProjection.timelineUsForDisplay(
-                    displayUs = startMs.coerceAtLeast(0L) * 1000L,
-                    currentTimelineUs = currentT,
-                    window = w,
-                ) / 1000L
+            val playCurrentT = if (sourceActive && p.currentPosition > 0L) {
+                p.currentPosition * 1000L
+            } else {
+                sourceStartMs(mode) * 1000L
+            }
+            val playStartT = LoopSourceProjection.timelineUsForDisplay(
+                displayUs = startMs.coerceAtLeast(0L) * 1000L,
+                currentTimelineUs = playCurrentT,
+                window = w,
+            ) / 1000L
+            if (w != null && prepareSource(song, w, playStartT)) {
+                val startT = playStartT
                 val wasEnded = p.playbackState == Player.STATE_ENDED
                 p.seekTo(startT)
                 recordAppliedSeek(startT)
@@ -547,13 +548,14 @@ class PreviewPlayer @Inject constructor(
             if (!play) player?.pause()
             return
         }
-        if (w != null && shouldUseSource(mode) && prepareSource(song, w)) {
+        val armTargetT = if (w != null) PreviewSeekPolicy.restoreTimelineMs(target, w) else 0L
+        if (w != null && shouldUseSource(mode) && prepareSource(song, w, armTargetT)) {
             val p = player ?: return
             controller.window = w
             controller.tapWindow = w
             _sourceFirstBlockReady.value = false
             // 时间轴落点 T 的唯一来源(纯函数,单测锁"落点=请求值")。
-            val targetT = PreviewSeekPolicy.restoreTimelineMs(target, w)
+            val targetT = armTargetT
             p.seekTo(targetT)
             recordAppliedSeek(targetT)
             sourceActive = true
@@ -1023,8 +1025,8 @@ class PreviewPlayer @Inject constructor(
                 updatePositionOnce()
                 return
             }
-            if (prepareSource(song, newWindow)) {
-                val windowStartT = sourceStartMs(this.mode)
+            val windowStartT = sourceStartMs(this.mode)
+            if (prepareSource(song, newWindow, windowStartT)) {
                 p.seekTo(windowStartT)
                 recordAppliedSeek(windowStartT)
                 if (wasPlaying) { ensurePreviewGate(); p.play() } else p.pause()
@@ -1498,7 +1500,11 @@ class PreviewPlayer @Inject constructor(
      * - MediaItem 打 [LoopSourceMediaTag]，供 LoopSessionPlayer 未来识别；
      * - A/B 变化 = 新 timeline/new source（新缓存 key），不重建 ExoPlayer。
      */
-    private fun prepareSource(song: Song, window: LoopWindow): Boolean {
+    private fun prepareSource(
+        song: Song,
+        window: LoopWindow,
+        startTimelineMs: Long = Long.MIN_VALUE,
+    ): Boolean {
         val p = ensurePlayer(EngineKind.SOURCE)
         if (source != null &&
             sourceWindow == window &&
@@ -1518,6 +1524,12 @@ class PreviewPlayer @Inject constructor(
                 format = format,
                 entryPositionUs = window.loopStartUs,
             )
+            // issue 00035:参照式重复检测的源(仅 debug 启用;解码按需,后台线程)。
+            com.zjr.hesimusic.loop.audio.PcmRefEchoProbe.configure(song.filePath, timeline) { startUs, endUs ->
+                kotlinx.coroutines.runBlocking {
+                    pcmDecoder.decodePcm16Range(song.filePath, startUs, endUs)
+                }
+            }
             val item = song.toMediaItem().buildUpon()
                 .setTag(LoopSourceMediaTag)
                 .build()
@@ -1543,7 +1555,16 @@ class PreviewPlayer @Inject constructor(
             }
             Log.d(TAG, "source pipeline=" + LoopSourcePipeline.current + " source=" + mediaSource)
             p.setMediaSource(mediaSource, /* resetPosition= */ false)
+            // seek-first: 先给目标位置再 prepare,避免从 A 段先灌 MAX_AHEAD=5s 才开始 seek。
+            if (startTimelineMs != Long.MIN_VALUE) {
+                p.seekTo(startTimelineMs)
+            }
             p.prepare()
+            Log.i(
+                TAG,
+                "LoopSeekOrder prepareStart=" + startTimelineMs + "ms seekTarget=" +
+                    startTimelineMs + "ms resetPosition=false",
+            )
             this.source = mediaSource
             this.sourceTimeline = timeline
             this.sourceWindow = window

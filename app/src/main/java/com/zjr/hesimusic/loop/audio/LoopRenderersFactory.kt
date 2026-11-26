@@ -26,10 +26,12 @@ class LoopRenderersFactory(
         floatOutput: Boolean,
         playbackParams: Boolean,
     ): AudioSink {
-        val delegate = DefaultAudioSink.Builder(context)
+        val builder = DefaultAudioSink.Builder(context)
             .setEnableFloatOutput(floatOutput)
             .setEnableAudioTrackPlaybackParams(playbackParams)
-            .build()
+        // issue 00035 后续：debug 源集注册的只读 AudioTrack 探针；release 为 null，行为不变。
+        AudioTrackProbeHook.provider()?.let { builder.setAudioTrackProvider(it) }
+        val delegate = builder.build()
         val sink = LoopAudioSink(controller, delegate, gateOwner)
         runCatching {
             android.util.Log.i(

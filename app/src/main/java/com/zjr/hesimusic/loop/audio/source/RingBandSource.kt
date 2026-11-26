@@ -191,7 +191,7 @@ object RingBandSource {
             logger("RingBand resident provider skipped reason=content-uri path=" + real.path)
             return null
         }
-        return PcmResidentRangeProvider(
+        return PcmResidentProviderPool.acquire(
             path = real.path,
             expectedSampleRate = timeline.sampleRate,
             expectedChannels = timeline.channels,

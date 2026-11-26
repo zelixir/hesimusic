@@ -135,6 +135,15 @@ object AudioSinkRegistry {
         }
     }
 
+    /**
+     * 只读汇总:当前所有登记 sink 累计写出的帧数之和。
+     *
+     * 与 [stats] 不同,不更新 lastFrames/lastAtMs,可被 AudioTrack 探针按 100ms 采样而不干扰面板 fps。
+     */
+    fun totalFrames(): Long = synchronized(lock) {
+        entries.values.sumOf { (it.sink as? DebugAudioSink)?.debugWrittenFrames() ?: 0L }
+    }
+
     /** 释放除 [keep] 外的所有残留 sink;返回本次清扫数量。 */
     fun releaseAllExcept(keep: Any?): Int {
         val stale: List<Entry>

@@ -58,6 +58,21 @@ class LoopingPcmMediaPeriodPrepareTest {
     }
 
     @Test
+    fun `readDiscontinuity reports seek target once`() {
+        val tl = LoopingPcmTestSupport.timeline()
+        val provider = LoopingPcmTestSupport.provider(tl)
+        val period = LoopingPcmMediaPeriod(
+            timeline = tl,
+            provider = provider,
+            dispatcher = FakeDispatcher(),
+            logger = {},
+        )
+        period.seekToUs(12_000_000L)
+        assertEquals(12_000_000L, period.readDiscontinuity())
+        assertEquals(androidx.media3.common.C.TIME_UNSET, period.readDiscontinuity())
+    }
+
+    @Test
     fun `prepare decodes first block and calls onPrepared`() {
         val tl = LoopingPcmTestSupport.timeline()
         val provider = LoopingPcmTestSupport.provider(tl)

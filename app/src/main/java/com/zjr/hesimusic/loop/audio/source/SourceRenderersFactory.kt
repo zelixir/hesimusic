@@ -44,11 +44,13 @@ class TapAudioSink(
     )
 
     private var handledBuffers = 0L
+    private var flushCount = 0L
     private var lastBufferLogMs = 0L
     private var lastDutyLogMs = 0L
     private var tapBytesPerFrame = 0
     private var inputSampleRate = 0
     private var inputChannels = 0
+    private var inputPcmFloat = false
     private var seenFrames = 0L
     private var writtenFrames = 0L
     private var tapWasActive = false
@@ -74,6 +76,7 @@ class TapAudioSink(
         tapBytesPerFrame = (inputFormat.channelCount * 2).coerceAtLeast(0)
         inputSampleRate = inputFormat.sampleRate
         inputChannels = inputFormat.channelCount
+        inputPcmFloat = inputFormat.pcmEncoding == C.ENCODING_PCM_FLOAT
         sinkBytesPerFrame = bytesPerFrameOf(inputFormat)
         if (MimeTypes.AUDIO_RAW == inputFormat.sampleMimeType &&
             inputFormat.channelCount > 0 &&
@@ -106,6 +109,30 @@ class TapAudioSink(
         encodedAccessUnitCount: Int,
     ): Boolean {
         handledBuffers += 1L
+        if (handledBuffers <= 3L) {
+            runCatching {
+                Log.i(
+                    "LoopSeekOrder",
+                    "firstPts=" + presentationTimeUs + "us buffer=" + handledBuffers +
+                        " afterFlush=" + flushCount,
+                )
+            }
+        }
+        if (handledBuffers == 1L || handledBuffers % 20L == 0L) {
+            logD(
+                "LoopDupTrace sink=" + handledBuffers + " ptsUs=" + presentationTimeUs +
+                    " bytes=" + buffer.remaining(),
+            )
+        }
+        // issue 00035:写入层来源/帧号定位(只读;每次写 delegate 一行)。
+        runCatching {
+            Log.d(
+                "LoopDupTrace",
+                "delegate sink=SOURCE source=input ptsUs=" + presentationTimeUs +
+                    " frames=" + (if (tapBytesPerFrame > 0) buffer.remaining() / tapBytesPerFrame else 0) +
+                    " pos=" + buffer.position() + "/" + buffer.limit(),
+            )
+        }
         // issue 00035:写入层重复/回读检测(只读 buffer,不改变位置)。
         val allowed = com.zjr.hesimusic.loop.audio.SinkWriteAudit.onWrite(
             sink = "SOURCE",
@@ -175,6 +202,7 @@ class TapAudioSink(
                     ByteBuffer.wrap(copy),
                     writeFrom - start,
                     end - writeFrom,
+                    captureEcho = false,
                 )
                 if (written > 0) {
                     if (tapBytesPerFrame > 0) {
@@ -204,6 +232,44 @@ class TapAudioSink(
             }
             if (consumedBytes > 0) {
                 outputFrames.addAndGet((consumedBytes / sinkBytesPerFrame).toLong())
+                // 只记录 delegate 实际消费的区间,避免部分消费时把剩余部分重复计为 dup。
+                com.zjr.hesimusic.loop.audio.SinkWriteAudit.onConsumed(
+                    sink = "SOURCE",
+                    buffer = buffer,
+                    startOffset = start,
+                    consumedBytes = consumedBytes,
+                    presentationTimeUs = presentationTimeUs,
+                    sampleRate = inputSampleRate,
+                    channels = inputChannels,
+                    bytesPerFrame = sinkBytesPerFrame,
+                    source = "input",
+                )
+                // issue 00035 后续：SOURCE 路径的输出侧自相关探针。tap 未开时 tapPcm 不会被调用，
+                // 所以在 delegate 消费后按实际消费区间单独喂一次；只读，不改 buffer。
+                // 无论 tap 是否开启都由这里喂一次,避免 tap 分支(或 currentFormat 未就绪)导致探针饿死。
+                if (com.zjr.hesimusic.loop.audio.PcmEchoProbe.enabled &&
+                    inputSampleRate > 0 && inputChannels > 0
+                ) {
+                    com.zjr.hesimusic.loop.audio.PcmEchoProbe.capture(
+                        controller,
+                        buffer,
+                        start,
+                        consumedBytes,
+                        inputSampleRate,
+                        inputChannels,
+                        sinkBytesPerFrame,
+                        inputPcmFloat,
+                        // presentationTimeUs 是 buffer 起点;若 delegate 只消费了一部分,
+                        // 下一次 offset 已前进,必须把这段偏移补回 PTS,否则每 6ms 会出现假 gap。
+                        ptsUs = presentationTimeUs +
+                            (if (sinkBytesPerFrame > 0 && inputSampleRate > 0) {
+                                (start / sinkBytesPerFrame).toLong() * 1_000_000L / inputSampleRate
+                            } else {
+                                0L
+                            }),
+                        requestedBytes = end - start,
+                    )
+                }
             }
         }
         val now = System.currentTimeMillis()
@@ -247,6 +313,10 @@ class TapAudioSink(
     }
 
     override fun flush() {
+        flushCount += 1L
+        runCatching {
+            Log.i("LoopSeekOrder", "flushConfirm sink=SOURCE count=" + flushCount)
+        }
         logD("tap flush")
         controller.onSinkFlush()
         super.flush()
@@ -330,10 +400,12 @@ class SourceRenderersFactory(
         floatOutput: Boolean,
         playbackParams: Boolean,
     ): AudioSink {
-        val delegate = DefaultAudioSink.Builder(context)
+        val builder = DefaultAudioSink.Builder(context)
             .setEnableFloatOutput(false)
             .setEnableAudioTrackPlaybackParams(playbackParams)
-            .build()
+        // issue 00035 后续：debug 源集注册的只读 AudioTrack 探针；release 为 null，行为不变。
+        com.zjr.hesimusic.loop.audio.AudioTrackProbeHook.provider()?.let { builder.setAudioTrackProvider(it) }
+        val delegate = builder.build()
         val sink = TapAudioSink(delegate, controller, gateOwner)
         runCatching {
             android.util.Log.i(

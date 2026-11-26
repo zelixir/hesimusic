@@ -1,4 +1,4 @@
-# 预览 SOURCE 的 PCM tap(issue 00035 取证)
+# 预览 PCM tap(SOURCE + M3′，issue 00035 取证)
 
 ## 为什么单独写一页
 
@@ -30,11 +30,13 @@
 因此：
 
 - 预览已在播 SOURCE：**立刻生效，不需要 seek / 重选候选 / 重建播放器**；
-- 预览还没创建 / 当前是 M3′：先开着 tap 即可，下一次创建 SOURCE（切到
-  「仅循环段」/「接缝检查」等）时 `registerTap` 会**自动补发**当前文件；
+- 预览还没创建：先开着 tap 即可，下一次创建 SOURCE（切到「仅循环段」/「接缝检查」等）
+  时 `registerTap` 会**自动补发**当前文件；
+- **M3′（完整循环）也已支持**：`LoopAudioSink` 实现同一套 tap，三条写路径
+  （input / source / replay）都在 `writeToDelegate` 内落盘；`main:false` 时只取预览；
 - 引擎 M3′ ↔ SOURCE 切换：`release()` 只清回调，不清当前文件，新源会续上同一个 wav；
-- 预览播放器真正释放（退页/重建失败回退）时，会同时把旧 controller 的 tap 关掉：
-  即使旧 player 泄漏、仍在出声，也不会继续往同一个 wav 里写，避免两路 PCM 混在一个文件。
+- 预览播放器真正释放（退页/重建失败回退）时，tap 只在 **release/排空完成之后**才关：
+  旧 sink 排空期间的数据也会进 wav（否则"叠加"会被构造性地过滤掉）；释放完成后才停止写入。
 
 关闭：`POST /debug/tap {"path":null}`。关闭会立即停掉当前 sink 的写入并回填 WAV 头。
 
@@ -98,6 +100,34 @@ bun run tools/loop-tap-duplicate.ts seam.wav --minLagMs 50 --maxLagMs 300
 sinkTapTargets / sinkTapActive。/debug/preview.tapActive/tapBytes 只是当前实例的口径，
 以 /debug/sinks.sinkStats[*].tapActive/tapBytes 为准。
 
+## M3′ tap 的落盘口径
+
+- `LoopAudioSink` 的 tap 与 `TapAudioSink` 共用 `LoopAudioController.setPcmTap`：
+  WAV 头 + 44.1k/2ch（以实际 configure 的格式为准）；
+- `writeToDelegate(buffer, pts, source)` 统一处理 input/source/replay，
+  被闸门阻断时不写 tap；
+- 单测覆盖：tap 开启三条路径都增长、tap 关闭不再增长、WAV 头为 RIFF/WAVE 且
+  channels=2 / sampleRate=44100。
+
+## 效果链之后抓音(debug only)
+
+sink 的 tap 是 **pre-effects**;系统 MiSound/空间音频等 effect 在 sink 之后,可能加延迟副本。
+debug 包提供:
+
+    POST /debug/capture {"action":"start"}   # 或 /debug/capture/start
+    POST /debug/capture {"action":"stop"}
+
+- 第一次 start 会拉起 `CapturePermissionActivity`,依次请求 RECORD_AUDIO 和一次
+  MediaProjection 系统授权,然后返回 **403** + 说明;授权后重试即开始;
+- 抓取配置:`AudioPlaybackCaptureConfiguration` matching uid=self + USAGE_MEDIA,
+  48kHz/2ch/PCM16;
+- 文件:`files/evidence/mix.pcm`(裸 PCM)与 `files/evidence/mix.wav`(stop 时加 WAV 头);
+- 状态:`/state.audioCapture`(running/frames/hasProjection/lastError/pcmPath/wavPath);
+- MediaProjection 需要 `mediaProjection` 前台服务(debug 内 `CaptureForegroundService`),
+  只在 debug 变体注册,release/prod 不受影响;
+- 判据:tap(pre)与 capture(post)同时录 15s,对齐后做每-lag 平均相关;
+  capture 在 50~300ms 出现 mean≈0.4~0.6 峰而 tap 没有 → 系统音效确认。
+
 ## 双路判定（不依赖 dumpsys）
 
 GET /debug/sinks 的 sinkStats 每个 sink 给出：
@@ -107,6 +137,15 @@ GET /debug/sinks 的 sinkStats 每个 sink 给出：
 - tapActive / tapBytes：该 sink 自己的 tap 状态。
 
 **判据：同一秒内两个 sink 的 framesPerSec 都 > 0 = 两路在写（双路）**；只有一个 > 0 = 单路。
+
+主播放 sink 也已注册（owner=Main），所以 /debug/sinks 通常能看到两条：
+
+- owner=Main：主播放器（LoopAudioSink / TapAudioSink）；
+- owner=Preview：结果页预览。
+
+返回里还有 audibleCount = 本次采样 framesPerSec>0 的 sink 数（含主路）：
+audibleCount=2 就是主播放+预览同时出声，1 = 单路，0 = 都没写。
+/debug/tap 默认只 tap 预览；要一起 tap 主路必须显式传 "main": true。
 轮询示例：
 
    1..10 | % { (Invoke-RestMethod http://127.0.0.1:18765/debug/sinks).sinkStats |
