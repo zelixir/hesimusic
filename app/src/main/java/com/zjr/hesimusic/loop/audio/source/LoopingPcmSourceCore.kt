@@ -23,6 +23,8 @@ class LoopingPcmSourceCore(
     maxCacheBytes: Long = PcmBlockCache.DEFAULT_MAX_BYTES,
     private val prefetchBlocks: Int = DEFAULT_PREFETCH_BLOCKS,
     private val logger: (String) -> Unit = {},
+    /** true = provider 是常驻顺序会话,块解码不得带 preroll(由调用方根据 provider 类型传)。 */
+    private val sequentialProvider: Boolean = false,
 ) {
 
     data class ReadResult(
@@ -351,7 +353,8 @@ class LoopingPcmSourceCore(
         emittedFrames += step
         nextFrame = timeline.normalizeFrame(nextFrame + step)
         cache.trimToBudget(timeline.blockIndexForFrame(nextFrame))
-        pendingDiscontinuityUs = positionUs
+        // skipData 是 renderer 的正常丢样本(启动/latency),不是 seek;
+        // 绝不能报 discontinuity,否则 Media3 会反复 flush/重建,SEAM 下 PTS 会来回跳。
         step.toInt()
     }
 
@@ -360,6 +363,8 @@ class LoopingPcmSourceCore(
             released = true
             cache.clear()
         }
+        // 常驻顺序 provider 由本 core 独占时显式释放(回退分块路的 MediaCodec)。
+        (provider as? ReleasablePcmRangeProvider)?.release()
     }
 
     private fun maybeLogCacheLocked() {
@@ -426,10 +431,19 @@ class LoopingPcmSourceCore(
         if (!cache.markPending(block)) return false
         val startUs = timeline.blockDecodeStartUs(block)
         val endUs = timeline.blockDecodeEndUs(block)
-        // 每个 1s 块独立起 MediaCodec；带 250ms 预热区，解码后裁掉，避免块边界
-        // 出现 codec priming 造成的低电平/爆音。
-        val decodeStartUs = (startUs - DECODE_PREROLL_US).coerceAtLeast(0L)
-        val dropFrames = Pcm16Frames.frameAtOrAfterUs(startUs - decodeStartUs, timeline.sampleRate)
+        // 常驻顺序 provider:块 k+1 从块 k 的末尾样本继续,不做 preroll/trim;
+        // 独立 provider 才用 250ms 预热区裁掉 codec priming。
+        val sequential = sequentialProvider || provider is PcmResidentRangeProvider
+        val decodeStartUs = if (sequential) {
+            startUs
+        } else {
+            (startUs - DECODE_PREROLL_US).coerceAtLeast(0L)
+        }
+        val dropFrames = if (sequential) {
+            0L
+        } else {
+            Pcm16Frames.frameAtOrAfterUs(startUs - decodeStartUs, timeline.sampleRate)
+        }
         val expectedFrames = timeline.blockFrames(block)
         var error: String? = null
         var segment: com.zjr.hesimusic.loop.analysis.Pcm16Segment? = null

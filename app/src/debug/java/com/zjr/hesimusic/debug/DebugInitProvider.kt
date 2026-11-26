@@ -37,6 +37,7 @@ class DebugInitProvider : ContentProvider() {
             // issue 00035 后续：输出侧 PCM 自相关探针（只读 buffer，只在 debug 进程开启）。
             com.zjr.hesimusic.loop.audio.PcmEchoProbe.enabled = true
             com.zjr.hesimusic.loop.audio.PcmRefEchoProbe.enabled = true
+            com.zjr.hesimusic.debug.ProbeLedger.install()
             // issue 00035 后续:AudioTrack 层实时账本(只读采样,不改播放路径)。
             com.zjr.hesimusic.loop.audio.AudioTrackProbeHook.providerFactory = { AudioTrackProbe.INSTANCE }
             // issue 00035:结果页实时指标面板(仅 debug/v2,默认折叠)。

@@ -95,6 +95,10 @@ object SinkWriteAudit {
             startOffset = startOffset,
             length = consumedBytes,
         )
+        ProbeLedgerHook.onConsumed?.invoke(
+            sink, buffer, startOffset, consumedBytes, presentationTimeUs,
+            sampleRate, channels, bytesPerFrame,
+        )
     }
 
     fun snapshot(): Map<String, Any?> = linkedMapOf(

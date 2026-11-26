@@ -55,9 +55,14 @@ object RingBandSource {
         maxMemoryBytes: Long,
         divisor: Long = BUDGET_DIVISOR_MAIN,
     ): Boolean {
+        if (forceFallback) return false
         val bytes = timeline.loopFrames * timeline.bytesPerFrame
         return bytes > 0L && bytes <= budgetBytes(maxMemoryBytes, divisor)
     }
+
+    /** debug-only:强制走 1s 分块路径(探针文件通常很小,默认会走环带)。 */
+    @Volatile
+    var forceFallback: Boolean = false
 
     fun create(
         item: MediaItem,

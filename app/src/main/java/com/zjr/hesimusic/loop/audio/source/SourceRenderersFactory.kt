@@ -45,6 +45,8 @@ class TapAudioSink(
 
     private var handledBuffers = 0L
     private var flushCount = 0L
+    private var delegateWrites = 0L
+    private var lastDelegateEndPtsUs = Long.MIN_VALUE
     private var lastBufferLogMs = 0L
     private var lastDutyLogMs = 0L
     private var tapBytesPerFrame = 0
@@ -185,6 +187,25 @@ class TapAudioSink(
         val start = buffer.position()
         val end = buffer.limit()
         val hasData = buffer.hasRemaining()
+        if (hasData && sinkBytesPerFrame > 0 && inputSampleRate > 0) {
+            val inFrames = (end - start) / sinkBytesPerFrame
+            val inStartPts = presentationTimeUs + (start / sinkBytesPerFrame) * 1_000_000L / inputSampleRate
+            val inEndPts = inStartPts + inFrames * 1_000_000L / inputSampleRate
+            if (lastDelegateEndPtsUs != Long.MIN_VALUE &&
+                inStartPts < lastDelegateEndPtsUs - 20_000L
+            ) {
+                runCatching {
+                    Log.w(
+                        "LoopDupTrace",
+                        "input-overlap prevEnd=" + lastDelegateEndPtsUs +
+                            " newStart=" + inStartPts +
+                            " overlap=" + ((lastDelegateEndPtsUs - inStartPts) / 1000L) + "ms" +
+                            " frames=" + inFrames + " write=" + delegateWrites,
+                    )
+                }
+            }
+            lastDelegateEndPtsUs = inEndPts
+        }
         if (hasData && tapBytesPerFrame > 0) {
             seenFrames += (end - start).toLong() / tapBytesPerFrame
         }
@@ -251,6 +272,14 @@ class TapAudioSink(
                     bytesPerFrame = sinkBytesPerFrame,
                     source = "input",
                 )
+                delegateWrites += 1L
+                runCatching {
+                    Log.d(
+                        "LoopDupTrace",
+                        "input-written write=" + delegateWrites + " pts=" + presentationTimeUs +
+                            " consumedFrames=" + (consumedBytes / sinkBytesPerFrame),
+                    )
+                }
                 // issue 00035 后续：SOURCE 路径的输出侧自相关探针。tap 未开时 tapPcm 不会被调用，
                 // 所以在 delegate 消费后按实际消费区间单独喂一次；只读，不改 buffer。
                 // 无论 tap 是否开启都由这里喂一次,避免 tap 分支(或 currentFormat 未就绪)导致探针饿死。

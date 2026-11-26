@@ -136,3 +136,25 @@ foreach ($cand in $Candidates) {
 
 Write-Output "--- summary (all rows have isPlaying=true) ---"
 $all | Format-Table -AutoSize | Out-String -Width 160
+# --- 方向锁定保护(issue 00035 事故):记录进入时的旋转设置,结束时若被改动则恢复 ---
+$rotSerial = $env:ROTATION_GUARD_SERIAL
+if (-not $rotSerial) { $rotSerial = "e95221d0" }
+$rotAdb = "$env:ANDROID_HOME\platform-tools\adb.exe"
+$rotBefore = (& $rotAdb -s $rotSerial shell "settings get system accelerometer_rotation" 2>$null)
+if ($rotBefore) { $rotBefore = $rotBefore.Trim() }
+$rotUserBefore = (& $rotAdb -s $rotSerial shell "settings get system user_rotation" 2>$null)
+if ($rotUserBefore) { $rotUserBefore = $rotUserBefore.Trim() }
+function RestoreRotationGuard {
+    if (-not $rotBefore) { return }
+    $now = (& $rotAdb -s $rotSerial shell "settings get system accelerometer_rotation" 2>$null)
+    if ($now) { $now = $now.Trim() }
+    if ($now -ne $rotBefore) {
+        & $rotAdb -s $rotSerial shell ("settings put system accelerometer_rotation " + $rotBefore) | Out-Null
+        if ($rotUserBefore) { & $rotAdb -s $rotSerial shell ("settings put system user_rotation " + $rotUserBefore) | Out-Null }
+        Write-Output ("[rotation-guard] CHANGED " + $rotBefore + " -> " + $now + "; restored")
+    } else {
+        Write-Output ("[rotation-guard] unchanged (" + $now + ")")
+    }
+}
+
+# 脚本结束前调用:RestoreRotationGuard

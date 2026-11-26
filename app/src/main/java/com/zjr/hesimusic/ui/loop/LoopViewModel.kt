@@ -161,6 +161,9 @@ class LoopViewModel @Inject constructor(
 
     /** 当前歌曲的探测格式(采样率/声道);整窗预填字节数判定用,按歌曲缓存。 */
     private var probedFormatSongId: Long? = null
+    /** debug 直析文件用的临时 songId;非空时 Done 判定也接受它。 */
+    @Volatile
+    private var debugSongId: Long? = null
     private var probedFormat: PcmTrackFormat? = null
 
     /** 分析管理器状态(兼容旧 UI;新 UI 读 pageState 的 Analyzing)。 */
@@ -575,6 +578,10 @@ class LoopViewModel @Inject constructor(
                 false
             }
         }
+        LoopUiDebugHooks.analyzeFile = { path, durationMs -> analyzeFileDebug(path, durationMs) }
+        LoopUiDebugHooks.previewSeek = { positionMs, play ->
+            previewPlayer.debugSeekAndPlay(positionMs, play)
+        }
         viewModelScope.launch {
             analysisManager.state.collect { state -> handleAnalysisState(state) }
         }
@@ -770,7 +777,7 @@ class LoopViewModel @Inject constructor(
 
             is AnalysisState.Done -> {
                 if (_pageState.value !is LoopPageState.Analyzing) return
-                if (state.songId != songId) return
+                if (state.songId != songId && state.songId != debugSongId) return
                 _peaks.value = state.peaks
                 val confirmed = runCatching {
                     analysisManager.getResultOnce(songId)?.confirmed ?: false
@@ -1377,12 +1384,77 @@ class LoopViewModel @Inject constructor(
         _notice.value = null
     }
 
+    /**
+     * debug-only:绕过曲库直接分析文件。返回后页面进入 Ready,后续
+     * /debug/candidate、/debug/mode、/debug/preview-play 与普通歌曲同一路径。
+     */
+    fun analyzeFileDebug(path: String, durationMs: Long): Map<String, Any?> {
+        val id = 9_000_000_000L + (path.hashCode().toLong() and 0x3fffffffL)
+        val duration = durationMs.coerceAtLeast(1_000L)
+        val song = Song(
+            id = id,
+            title = "probe:" + java.io.File(path).name,
+            artist = "probe",
+            album = "probe",
+            filePath = path,
+            duration = duration,
+            mimeType = "audio/wav",
+            size = runCatching { java.io.File(path).length() }.getOrDefault(0L),
+            dateAdded = System.currentTimeMillis(),
+        )
+        debugSongId = id
+        viewModelScope.launch {
+            _song.value = song
+            _peaks.value = null
+            dispatch(LoopPageEvent.AnalysisProgress(AnalysisPhase.DECODING, 0f))
+            runAnalysis(song)
+        }
+
+        val deadline = System.currentTimeMillis() + 30_000L
+        while (System.currentTimeMillis() < deadline) {
+            val ready = _pageState.value as? LoopPageState.Ready
+            if (ready != null) {
+                val candidates = ready.candidates.mapIndexed { index, c ->
+                    linkedMapOf<String, Any?>(
+                        "index" to index + 1,
+                        "startMs" to c.startSamples * 1000L / ready.sampleRate.coerceAtLeast(1),
+                        "endMs" to c.endSamples * 1000L / ready.sampleRate.coerceAtLeast(1),
+                    )
+                }
+                return linkedMapOf(
+                    "songId" to id,
+                    "candidatesCount" to candidates.size,
+                    "candidates" to candidates,
+                    "path" to path,
+                    "analyzing" to false,
+                )
+            }
+            if (_pageState.value is LoopPageState.Failed) {
+                return linkedMapOf(
+                    "songId" to id,
+                    "candidatesCount" to 0,
+                    "error" to "analysis-failed",
+                    "path" to path,
+                )
+            }
+            Thread.sleep(100L)
+        }
+        return linkedMapOf(
+            "songId" to id,
+            "candidatesCount" to 0,
+            "error" to "analysis-timeout",
+            "path" to path,
+        )
+    }
+
     override fun onCleared() {
         LoopUiDebugHooks.selectCandidate = null
         LoopUiDebugHooks.uiSnapshot = null
         LoopUiDebugHooks.setMode = null
         LoopUiDebugHooks.previewPlay = null
         LoopUiDebugHooks.previewStop = null
+        LoopUiDebugHooks.analyzeFile = null
+        LoopUiDebugHooks.previewSeek = null
         cancelPrefillInternal()
         clearPreparing()
         previewPlayer.release()

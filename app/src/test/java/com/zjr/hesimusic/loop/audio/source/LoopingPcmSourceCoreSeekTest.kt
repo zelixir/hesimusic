@@ -137,14 +137,34 @@ class LoopingPcmSourceCoreSeekTest {
     }
 
     @Test
-    fun `skipToPts reports discontinuity target`() {
+    fun `sequential provider decodes blocks without preroll`() {
+        val tl = LoopingPcmTestSupport.timeline()
+        val provider = LoopingPcmTestSupport.provider(tl)
+        val core = LoopingPcmSourceCore(
+            timeline = tl,
+            provider = provider,
+            sequentialProvider = true,
+        )
+        core.seekToTimelineUs(0L)
+        LoopingPcmTestSupport.readExact(core, tl.sampleRate * 2, maxFramesPerRead = 4_000)
+        val calls = provider.callsSnapshot()
+        assertTrue("至少解两块", calls.size >= 2)
+        assertEquals("顺序 provider 首块不能带 250ms preroll", tl.blockDecodeStartUs(0), calls.first().first)
+        assertTrue(
+            "顺序 provider 不能出现 A-250ms 请求",
+            calls.none { it.first == tl.blockDecodeStartUs(0) - LoopingPcmSourceCore.DECODE_PREROLL_US },
+        )
+    }
+
+    @Test
+    fun `skipToPts is not a discontinuity`() {
         val (core, _, tl) = newCore()
         core.seekToTimelineUs(0L)
         readFirst(core, tl)
         core.takeDiscontinuityUs()
         assertTrue(core.skipToPts(5_000_000L) > 0)
-        assertEquals(5_000_000L, core.takeDiscontinuityUs())
         assertEquals(
+            "skipData 不能让 Media3 flush",
             LoopingPcmSourceCore.NO_DISCONTINUITY,
             core.takeDiscontinuityUs(),
         )

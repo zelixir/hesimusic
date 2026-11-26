@@ -524,12 +524,16 @@ object LoopDebugServer {
             method == "GET" && segments == listOf("debug", "ui") -> handleDebugUi()
             method == "GET" && segments == listOf("debug", "gate-flush") -> handleGateFlushStatus()
             method == "POST" && segments == listOf("debug", "gate-flush") -> handleGateFlushSet(body)
+            method == "POST" && segments == listOf("debug", "analyze-file") -> handleDebugAnalyzeFile(body)
+            method == "POST" && segments == listOf("debug", "force-fallback") -> handleDebugForceFallback(body)
+            method == "GET" && segments == listOf("debug", "library-status") -> handleDebugLibraryStatus(params)
             method == "POST" && segments == listOf("debug", "reconnect") -> handleDebugReconnect()
             method == "POST" && segments == listOf("debug", "pcm-compare") -> handlePcmCompare(body)
             method == "POST" && segments == listOf("debug", "decode-range") -> handleDecodeRange(body)
             method == "POST" && segments == listOf("debug", "seam") -> handleSeamToggle(body)
             method == "POST" && segments == listOf("debug", "source-mode") -> handleSourceModeToggle(body)
             method == "POST" && segments == listOf("debug", "preview-seek") -> handlePreviewSeek(body)
+            method == "POST" && segments == listOf("debug", "preview-seek-and-play") -> handlePreviewSeekAndPlay(body)
             method == "GET" && segments == listOf("debug", "preview") -> handlePreviewSnapshot()
             method == "GET" && segments == listOf("debug", "sinks") -> handleDebugSinks()
             method == "GET" && segments == listOf("debug", "frame-gaps") -> handleFrameGaps(params)
@@ -619,6 +623,7 @@ object LoopDebugServer {
             "pcmEcho" to com.zjr.hesimusic.loop.audio.PcmEchoProbe.snapshot(),
             "pcmRefEcho" to com.zjr.hesimusic.loop.audio.PcmRefEchoProbe.snapshot(),
             "seamGuard" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status(),
+            "probeLedger" to com.zjr.hesimusic.debug.ProbeLedger.status(),
             "guardMs" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.guardMs,
             "guardEntered" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status()["guardEntered"],
             "guardSkips" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status()["guardSkips"],
@@ -1857,7 +1862,17 @@ object LoopDebugServer {
         val wasPlaying = before["isPlaying"] == true
         val t0 = SystemClock.elapsedRealtime()
         val ok = LoopPreviewDebugBridge.requestSeek(requested)
-        if (!ok) throw HttpError(409, "preview seek bridge is not registered (SOURCE player not created)")
+        if (!ok) {
+            val hook = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.previewSeek
+                ?: throw HttpError(409, "preview seek unsupported: no SOURCE bridge and no active page")
+            val fallback = onMainThread("preview-seek") { hook(requested, false) }
+            return linkedMapOf(
+                "ok" to true,
+                "fallback" to true,
+                "requestedMs" to requested,
+                "reason" to "no-source-bridge; used current preview player",
+            ) + fallback
+        }
 
         var last: Map<String, Any?> = before
         var applyMs: Long? = null
@@ -2086,6 +2101,95 @@ object LoopDebugServer {
             "isPlaying" to (ui["isPlaying"] ?: false),
             "positionMs" to (ui["positionMs"] ?: 0L),
         ) + loopStateSummary()
+    }
+
+    /** POST /debug/analyze-file {path,durationMs?} —— 绕过曲库直接分析,走 ViewModel 正式分析+预览路径。 */
+    private fun handleDebugAnalyzeFile(body: JSONObject?): Map<String, Any?> {
+        val path = body?.optString("path", "")?.trim().orEmpty()
+        if (path.isEmpty()) throw HttpError(400, "path required")
+        val file = java.io.File(path)
+        if (!file.isFile) throw HttpError(400, "file not found: " + path)
+        var durationMs = body?.optLong("durationMs", 0L) ?: 0L
+        if (durationMs <= 0L) {
+            durationMs = runCatching {
+                val mmr = android.media.MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(path)
+                    mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: 0L
+                } finally {
+                    mmr.release()
+                }
+            }.getOrDefault(0L)
+        }
+        if (durationMs <= 0L) throw HttpError(400, "cannot determine duration")
+        val hook = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.analyzeFile
+            ?: throw HttpError(503, "loop page not active")
+        return hook(path, durationMs)
+    }
+
+    /** POST /debug/force-fallback {enabled} —— debug 强制 SOURCE 走 1s 分块。 */
+    private fun handleDebugForceFallback(body: JSONObject?): Map<String, Any?> {
+        val enabled = body?.optBoolean("enabled", true) ?: true
+        com.zjr.hesimusic.loop.audio.source.RingBandSource.forceFallback = enabled
+        return linkedMapOf("ok" to true, "forceFallback" to enabled)
+    }
+
+    /** POST /debug/preview-seek-and-play {positionMs} —— 同位置 seek 后立即 play(FREE/FULL 也可)。 */
+    private fun handlePreviewSeekAndPlay(body: JSONObject?): Map<String, Any?> {
+        val requested = body?.requireLong("positionMs")
+            ?: throw HttpError(400, "positionMs is required")
+        if (requested < 0L) throw HttpError(400, "positionMs must be >= 0")
+        val hook = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.previewSeek
+            ?: throw HttpError(409, "preview seek unsupported: result page not active")
+        val initial = onMainThread("preview-seek-and-play") { hook(requested, true) }
+        var last: Map<String, Any?>? = null
+        val deadline = android.os.SystemClock.elapsedRealtime() + 2_500L
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            last = try { PreviewProbe.snapshot() } catch (_: Throwable) { null }
+            if (last != null && last["isPlaying"] == true) break
+            try { Thread.sleep(10L) } catch (_: InterruptedException) { break }
+        }
+        val snap = last
+        return linkedMapOf(
+            "ok" to true,
+            "requestedMs" to requested,
+            "positionMsBefore" to initial["positionMsBefore"],
+            "positionMsAfter" to (((snap?.get("liveDisplayMs") ?: snap?.get("displayMs"))
+                as? Number)?.toLong() ?: initial["positionMsAfter"]),
+            "isPlaying" to (snap?.get("isPlaying") ?: initial["isPlaying"]),
+            "mode" to (snap?.get("mode") ?: initial["mode"]),
+            "outsideLoop" to (snap?.get("outsideLoop") ?: initial["outsideLoop"]),
+            "engine" to snap?.get("engine"),
+            "reason" to if (snap == null) "preview probe unavailable" else null,
+        )
+    }
+
+    /** GET /debug/library-status?path=... —— 解释该文件是否被曲库收录。 */
+    private suspend fun handleDebugLibraryStatus(params: Map<String, String>): Map<String, Any?> {
+        val path = params["path"]?.trim().orEmpty()
+        if (path.isEmpty()) throw HttpError(400, "path required")
+        val d = deps()
+        val rows = d.appDatabase().songDao().getSongsByPath(path)
+        val file = java.io.File(path)
+        val reason = when {
+            rows.isNotEmpty() -> "indexed"
+            !file.exists() -> "file-not-found"
+            !file.isFile -> "not-a-regular-file"
+            !file.canRead() -> "not-readable"
+            path.substringAfterLast('.', "").lowercase() !in setOf("wav", "mp3", "flac", "m4a", "aac", "ogg", "opus") ->
+                "extension-filtered"
+            else -> "not-scanned-or-filtered"
+        }
+        return linkedMapOf(
+            "path" to path,
+            "indexed" to rows.isNotEmpty(),
+            "songId" to rows.firstOrNull()?.id,
+            "durationMs" to rows.firstOrNull()?.duration,
+            "sizeBytes" to file.length(),
+            "exists" to file.exists(),
+            "reason" to reason,
+        )
     }
 
     private fun handleGateFlushStatus(): Map<String, Any?> =

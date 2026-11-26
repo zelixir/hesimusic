@@ -901,6 +901,23 @@ class PreviewPlayer @Inject constructor(
      *   必须为 false 的场景:停止。停止不是"去区间外试听",不应换源;旧实现停止回
      *   LOOP_ONLY 的 A−300ms 预卷被判定为区外 → 换原生源 → 暂停态 sink 周期性写空帧(#84)。
      */
+    /** debug-only:FREE/FULL 也能从指定展示位置起播(A/B 对照用)。 */
+    fun debugSeekAndPlay(positionMs: Long, play: Boolean): Map<String, Any?> {
+        val before = _positionMs.value
+        seekToDisplayMs(positionMs.coerceAtLeast(0L))
+        if (play) {
+            playFromCurrent(mode, freeAudition = _outsideLoop.value)
+        }
+        return linkedMapOf(
+            "ok" to true,
+            "positionMsBefore" to before,
+            "positionMsAfter" to _positionMs.value,
+            "isPlaying" to (_isPlaying.value || player?.isPlaying == true),
+            "mode" to mode.name,
+            "outsideLoop" to _outsideLoop.value,
+        )
+    }
+
     fun seekToDisplayMs(ms: Long, allowFreeAudition: Boolean = true) {
         if (!prepared) return
         // 量测：先记请求（elapsedRealtime），真正 seekTo 后再记应用时刻（00023）。
