@@ -246,6 +246,13 @@ class LoopAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
+        if (SeamTransitionGuard.shouldDrop()) {
+            SeamTransitionGuard.noteSkips(
+                if (bytesPerFrame > 0) buffer.remaining() / bytesPerFrame else 0,
+            )
+            buffer.position(buffer.limit())
+            return true
+        }
         val allowed = SinkWriteAudit.onWrite(
             sink = "M3",
             expected = gateOwner,
@@ -1056,6 +1063,19 @@ class LoopAudioSink(
     }
 
     override fun flush() {
+        if (!SeamTransitionGuard.enter(
+                reason = "flush",
+                targetPtsUs = lastDelegateMediaPtsUs,
+                pause = { runCatching { super.pause() } },
+                flush = { flushInternal() },
+                play = { runCatching { super.play() } },
+            )
+        ) {
+            flushInternal()
+        }
+    }
+
+    private fun flushInternal() {
         flushSeq += 1L
         pendingInput = null
         pendingReplay = null

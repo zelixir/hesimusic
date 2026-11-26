@@ -618,6 +618,12 @@ object LoopDebugServer {
             // issue 00035 后续:输出侧 PCM 自相关(20~300ms 回声峰值/lag、1s 重复、持续时长)。
             "pcmEcho" to com.zjr.hesimusic.loop.audio.PcmEchoProbe.snapshot(),
             "pcmRefEcho" to com.zjr.hesimusic.loop.audio.PcmRefEchoProbe.snapshot(),
+            "seamGuard" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status(),
+            "guardMs" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.guardMs,
+            "guardEntered" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status()["guardEntered"],
+            "guardSkips" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status()["guardSkips"],
+            "lastGuardAtMs" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status()["lastGuardAtMs"],
+            "lastGuardReason" to com.zjr.hesimusic.loop.audio.SeamTransitionGuard.status()["lastGuardReason"],
             "playbackConfig" to PlaybackConfigMonitor.snapshot(),
             "library" to library,
             "server" to linkedMapOf(

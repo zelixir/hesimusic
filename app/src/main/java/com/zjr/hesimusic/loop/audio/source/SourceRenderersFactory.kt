@@ -108,6 +108,13 @@ class TapAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
+        if (com.zjr.hesimusic.loop.audio.SeamTransitionGuard.shouldDrop()) {
+            com.zjr.hesimusic.loop.audio.SeamTransitionGuard.noteSkips(
+                if (tapBytesPerFrame > 0) buffer.remaining() / tapBytesPerFrame else 0,
+            )
+            buffer.position(buffer.limit())
+            return true
+        }
         handledBuffers += 1L
         if (handledBuffers <= 3L) {
             runCatching {

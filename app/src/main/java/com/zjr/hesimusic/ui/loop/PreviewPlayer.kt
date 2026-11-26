@@ -369,6 +369,7 @@ class PreviewPlayer @Inject constructor(
      *   的 `auditionOutside` 传入;显式点模式/选候选恒为 false(每次都是明确的循环试听意图)。
      */
     fun play(mode: PreviewMode, startMs: Long, freeAudition: Boolean = false) {
+        com.zjr.hesimusic.loop.audio.SeamTransitionGuard.refresh(context)
         LoopSourcePauseGate.resume()
         val song = this.song ?: return
         // issue 00035:预览开始出声 = 先暂停主播放(抢占出声权),再让本路写 AudioTrack。
@@ -1599,8 +1600,15 @@ class PreviewPlayer @Inject constructor(
      * - SEAM → max(A, B−5s) − A；
      * - FULL 有前奏（A>0）不会走 SOURCE（[shouldUseSource] 为 false），交给 M3′ 从 0 起播。
      */
-    private fun sourceStartMs(mode: PreviewMode): Long =
-        PreviewStartPlan.sourceStartMs(mode, aMs, bMs, window)
+    private fun sourceStartMs(mode: PreviewMode): Long {
+        val base = PreviewStartPlan.sourceStartMs(mode, aMs, bMs, window)
+        val guard = com.zjr.hesimusic.loop.audio.SeamTransitionGuard.guardMs
+        return if (mode == PreviewMode.SEAM && guard > 0) {
+            (base - guard).coerceAtLeast(0)
+        } else {
+            base
+        }
+    }
 
         private fun applyLoopShape(song: Song) {
         val w = window ?: buildWindow(song.id, aMs, bMs).also {
