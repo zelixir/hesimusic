@@ -45,6 +45,38 @@ class LoopAudioSinkTest {
         assertEquals("相同 Format 不能重建 AudioTrack", 1, fake.configureCalls)
     }
 
+    @Test
+    fun `format change must still forward to delegate`() {
+        val (_, sink, fake) = rig()
+        sink.configure(PcmTestSupport.format(sampleRate = 48_000), 4096, null)
+        assertEquals("44100 -> 48000 必须重建 delegate", 2, fake.configureCalls)
+    }
+
+    @Test
+    fun `guard zero discontinuity still reaches delegate once`() {
+        SeamTransitionGuard.resetForTest()
+        val (_, sink, fake) = rig()
+        sink.handleDiscontinuity()
+        assertEquals(1, fake.discontinuityCalls)
+        assertEquals(0L, SeamTransitionGuard.status()["guardEntered"])
+    }
+
+    @Test
+    fun `guard discontinuity enters guard but reset still reaches delegate`() {
+        SeamTransitionGuard.resetForTest()
+        try {
+            val (_, sink, fake) = rig()
+            SeamTransitionGuard.guardMs = 400
+            SeamTransitionGuard.sleepOverride = {}
+            sink.handleDiscontinuity()
+            assertTrue("RESET 不能被 guard 吞掉", fake.discontinuityCalls >= 1)
+            assertEquals(1L, SeamTransitionGuard.status()["guardEntered"])
+            assertEquals("handleDiscontinuity", SeamTransitionGuard.status()["lastGuardReason"])
+        } finally {
+            SeamTransitionGuard.resetForTest()
+        }
+    }
+
     private fun feedFully(sink: LoopAudioSink, buffer: ByteBuffer, ptsUs: Long): Boolean {
         var guard = 0
         while (guard++ < 20_000) {

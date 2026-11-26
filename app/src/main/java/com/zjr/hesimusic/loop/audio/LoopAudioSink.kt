@@ -180,6 +180,23 @@ class LoopAudioSink(
     private var lastConfiguredChannelConfig: IntArray? = null
 
     override fun configure(format: Format, bufferSize: Int, audioTrackChannelConfig: IntArray?) {
+        if (!SeamTransitionGuard.enter(
+                reason = "configure",
+                targetPtsUs = lastDelegateMediaPtsUs,
+                pause = { runCatching { super.pause() } },
+                flush = { configureInternal(format, bufferSize, audioTrackChannelConfig) },
+                play = { runCatching { super.play() } },
+            )
+        ) {
+            configureInternal(format, bufferSize, audioTrackChannelConfig)
+        }
+    }
+
+    private fun configureInternal(
+        format: Format,
+        bufferSize: Int,
+        audioTrackChannelConfig: IntArray?,
+    ) {
         val bpf = bytesPerFrameOf(format)
         val sameFormat = configured &&
             lastConfiguredFormat == format &&
@@ -1049,17 +1066,31 @@ class LoopAudioSink(
         writtenPtsUs - biasUs
 
     override fun handleDiscontinuity() {
+        if (!SeamTransitionGuard.enter(
+                reason = "handleDiscontinuity",
+                targetPtsUs = lastDelegateMediaPtsUs,
+                pause = { runCatching { super.pause() } },
+                flush = { performDiscontinuity() },
+                play = { runCatching { super.play() } },
+            )
+        ) {
+            performDiscontinuity()
+        }
+    }
+
+    override fun setOutputStreamOffsetUs(offsetUs: Long) {
+        outputStreamOffsetUs = offsetUs
+        super.setOutputStreamOffsetUs(offsetUs)
+    }
+
+    /** RESET 语义:必须同步转发 delegate,并清 delegate PTS 基线;guard 不能吞掉。 */
+    private fun performDiscontinuity() {
         // delegate 已被告知时间戳不连续：允许后续重放从更早的位置重新开始。
         lastDelegatePtsUs = Long.MIN_VALUE
         lastDelegateMediaPtsUs = Long.MIN_VALUE
         lastInputPtsUs = Long.MIN_VALUE
         engine.onInputDiscontinuity()
         super.handleDiscontinuity()
-    }
-
-    override fun setOutputStreamOffsetUs(offsetUs: Long) {
-        outputStreamOffsetUs = offsetUs
-        super.setOutputStreamOffsetUs(offsetUs)
     }
 
     override fun flush() {
