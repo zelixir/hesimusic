@@ -40,16 +40,9 @@ class DebugInitProvider : ContentProvider() {
             com.zjr.hesimusic.debug.ProbeLedger.install()
             // issue 00035 后续:AudioTrack 层实时账本(只读采样,不改播放路径)。
             com.zjr.hesimusic.loop.audio.AudioTrackProbeHook.providerFactory = { AudioTrackProbe.INSTANCE }
-            // issue 00035:结果页实时指标面板(仅 debug/v2,默认折叠)。
-            com.zjr.hesimusic.ui.loop.LoopRealtimeMeterHook.content = { ctx ->
-                com.zjr.hesimusic.ui.loop.LoopRealtimeMeter(ctx)
-            }
-            // issue 00035 接缝层指标:接缝剖面(每次 B→A 跳变记一组数)。采集默认关闭,
-            // 结果页面板出现时开启;release 不编译 debug 源集。
+            // issue 00035 接缝层指标:接缝剖面(每次 B→A 跳变记一组数),只供调试端点读取;
+            // 结果页不再有可视化面板。
             com.zjr.hesimusic.loop.audio.SeamJumpMeter.enabled = true
-            com.zjr.hesimusic.ui.loop.SeamJumpPanelHook.content = {
-                com.zjr.hesimusic.ui.loop.SeamJumpMeterPanel()
-            }
             LoopDebugServer.start(app)
         } catch (t: Throwable) {
             // 启动失败绝不影响 app 进程

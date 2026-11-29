@@ -780,6 +780,9 @@ class LoopPcmEngine {
      * （输入 PCM 是源数据，提前捕获不影响最终输出内容；调用方必须每个 buffer 只调一次）。
      */
     @Synchronized
+    /** 会话结束清理(当前无 native 资源,保留契约入口)。 */
+    fun release() {}
+
     fun onBuffer(frameTimeUs: Long, frameCount: Int, src: ByteBuffer): BufferPlan {
         val srcPos = src.position()
         val srcRemaining = src.limit() - srcPos

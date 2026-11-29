@@ -526,6 +526,8 @@ object LoopDebugServer {
             method == "POST" && segments == listOf("debug", "gate-flush") -> handleGateFlushSet(body)
             method == "POST" && segments == listOf("debug", "analyze-file") -> handleDebugAnalyzeFile(body)
             method == "POST" && segments == listOf("debug", "force-fallback") -> handleDebugForceFallback(body)
+            method == "POST" && segments == listOf("debug", "block-trace") -> handleDebugBlockTrace(body)
+            method == "POST" && segments == listOf("debug", "block-trace", "dump") -> handleDebugBlockTraceDump()
             method == "GET" && segments == listOf("debug", "library-status") -> handleDebugLibraryStatus(params)
             method == "POST" && segments == listOf("debug", "reconnect") -> handleDebugReconnect()
             method == "POST" && segments == listOf("debug", "pcm-compare") -> handlePcmCompare(body)
@@ -1801,10 +1803,13 @@ object LoopDebugServer {
             DebugPlayerLink.message(DebugPlayerLink.REASON_NOT_INITIALIZED),
             DebugPlayerLink.REASON_NOT_INITIALIZED,
         )
-        val reconnected = p.forceReconnectAndAwait(2_000L)
-        Log.i(TAG, "explicit reconnect -> $reconnected")
+        // 不在 HTTP 线程阻塞等 controller:forceReconnect 会 post 到主线程,
+        // 而 HTTP 处理线程可能与主线程互等,导致 /state 也一起挂死。
+        p.forceReconnect("debug reconnect")
+        Log.i(TAG, "explicit reconnect scheduled (async)")
         return linkedMapOf(
-            "reconnected" to reconnected,
+            "reconnected" to false,
+            "scheduled" to true,
             "controllerAgeMs" to p.controllerAgeMs(),
             "connected" to p.isConnected(),
             "snapshotAgeMs" to p.snapshotAgeMs(),
@@ -2049,19 +2054,21 @@ object LoopDebugServer {
 
     /** POST /debug/mode {"mode":"SEAM"} —— 走 ViewModel.setMode,不伪造点击。 */
     private fun handleDebugMode(body: JSONObject?): Map<String, Any?> {
-        val mode = body?.optString("mode", "")?.trim().orEmpty()
-        if (mode.isEmpty()) throw HttpError(400, "mode required (FULL|LOOP_ONLY|SEAM|FREE)")
+        val mode = body?.optString("mode", "")?.trim()?.uppercase().orEmpty()
+        if (mode !in setOf("FULL", "LOOP_ONLY", "SEAM", "FREE")) {
+            throw HttpError(400, "mode must be FULL|LOOP_ONLY|SEAM|FREE")
+        }
         val set = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.setMode
             ?: throw HttpError(503, "loop page not active")
-        val ok = onMainThread("mode") { set(mode) }
-        if (!ok) throw HttpError(400, "invalid mode: " + mode)
-        val ui = com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
-            ?: emptyMap<String, Any?>()
+        // HTTP 线程不得等待主线程:只投递,结果由调用方轮询 /debug/preview 的 mode。
+        mainHandler.post { runCatching { set(mode) } }
         return linkedMapOf(
             "ok" to true,
-            "mode" to mode.uppercase(),
-            "ui" to ui,
-        ) + loopStateSummary()
+            "scheduled" to true,
+            "fromMode" to (com.zjr.hesimusic.ui.loop.LoopUiDebugHooks.uiSnapshot?.invoke()
+                ?.get("mode")),
+            "targetMode" to mode,
+        )
     }
 
     /** POST /debug/preview-play {play:Boolean} 或 {toggle:true} —— 预览正式播放路径。 */
@@ -2127,6 +2134,21 @@ object LoopDebugServer {
             ?: throw HttpError(503, "loop page not active")
         return hook(path, durationMs)
     }
+
+    /** POST /debug/block-trace {enabled} —— 回退路逐块对账日志开关(默认关)。 */
+    private fun handleDebugBlockTrace(body: JSONObject?): Map<String, Any?> {
+        val enabled = body?.optBoolean("enabled", true) ?: true
+        com.zjr.hesimusic.loop.audio.source.LoopBlockTrace.update(enabled)
+        return linkedMapOf(
+            "ok" to true,
+            "blockTrace" to enabled,
+            "identity" to System.identityHashCode(com.zjr.hesimusic.loop.audio.source.LoopBlockTrace),
+        )
+    }
+
+    /** POST /debug/block-trace/dump —— 导出环形缓冲(格式化在 HTTP 线程)。 */
+    private fun handleDebugBlockTraceDump(): Map<String, Any?> =
+        com.zjr.hesimusic.loop.audio.source.LoopBlockTrace.dump()
 
     /** POST /debug/force-fallback {enabled} —— debug 强制 SOURCE 走 1s 分块。 */
     private fun handleDebugForceFallback(body: JSONObject?): Map<String, Any?> {

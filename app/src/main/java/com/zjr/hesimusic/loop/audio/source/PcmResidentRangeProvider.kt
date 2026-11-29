@@ -340,6 +340,16 @@ class PcmResidentRangeProvider(
         return frames
     }
 
+    /** 会话式接口用:直接按样本序号 seek;只改 codec 位置,不重建对象。 */
+    @Synchronized
+    fun seekToSample(sampleIndex: Long) {
+        synchronized(lock) {
+            if (released) throw IllegalStateException("resident decoder released")
+            ensureSession()
+            seekTo(sampleIndex)
+        }
+    }
+
     // ------------------------------------------------------------------ 会话
 
     private fun ensureSession() {

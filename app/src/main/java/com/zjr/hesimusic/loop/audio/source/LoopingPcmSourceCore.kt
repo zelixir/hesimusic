@@ -25,6 +25,8 @@ class LoopingPcmSourceCore(
     private val logger: (String) -> Unit = {},
     /** true = provider 是常驻顺序会话,块解码不得带 preroll(由调用方根据 provider 类型传)。 */
     private val sequentialProvider: Boolean = false,
+    /** 会话式读取:非空时 read 直接按样本序号取,不使用块缓存/区间解码。 */
+    private val session: LoopPcmSession? = null,
 ) {
 
     data class ReadResult(
@@ -55,6 +57,7 @@ class LoopingPcmSourceCore(
     private var lastError: String? = null
     private var released: Boolean = false
     private var lastCacheLogMs: Long = 0L
+    private var traceBlockIndex: Int = -1
 
     /** seek/skip 后待报告给 Media3 的 discontinuity 位置;NO_DISCONTINUITY = 无。 */
     private var pendingDiscontinuityUs: Long = NO_DISCONTINUITY
@@ -90,7 +93,9 @@ class LoopingPcmSourceCore(
 
     fun decodeCallCount(): Long = synchronized(lock) { decodeCalls }
 
-    fun readyBlockCount(): Int = synchronized(lock) { cache.activeBlockCount() }
+    fun readyBlockCount(): Int = synchronized(lock) {
+        if (session != null) 2 else cache.activeBlockCount()
+    }
 
     /** 实际 read 出去的累计帧数（seek 不重置；tap seam 口径）。 */
     fun totalReadFrames(): Long = synchronized(lock) { totalReadFrames }
@@ -134,16 +139,18 @@ class LoopingPcmSourceCore(
     }
 
     fun currentBlockState(): PcmBlockCache.State? = synchronized(lock) {
-        cache.state(timeline.blockIndexForFrame(nextFrame))
+        if (session != null) PcmBlockCache.State.READY
+        else cache.state(timeline.blockIndexForFrame(nextFrame))
     }
 
     fun isCurrentBlockReady(): Boolean = synchronized(lock) {
-        cache.state(timeline.blockIndexForFrame(nextFrame)) == PcmBlockCache.State.READY
+        session != null || cache.state(timeline.blockIndexForFrame(nextFrame)) == PcmBlockCache.State.READY
     }
 
     fun needsDecode(): Boolean = synchronized(lock) { needsDecodeLocked() }
 
     private fun needsDecodeLocked(): Boolean {
+        if (session != null) return false
         val current = timeline.blockIndexForFrame(nextFrame)
         if (cache.state(current) != PcmBlockCache.State.READY) return true
         for (d in 1..prefetchBlocks) {
@@ -166,6 +173,8 @@ class LoopingPcmSourceCore(
     fun read(maxBytes: Int, advance: Boolean = true): ReadResult? = synchronized(lock) {
         if (released || maxBytes < timeline.bytesPerFrame) return null
         if (lastError != null) return null
+
+        if (session != null) return if (advance) sessionReadLocked(maxBytes) else null
 
         var block = currentBlockLocked()
         if (block == null) return null
@@ -220,6 +229,7 @@ class LoopingPcmSourceCore(
             skipStreak = 0
             cache.trimToBudget(timeline.blockIndexForFrame(nextFrame))
             maybeLogCacheLocked()
+            traceBlockRead(beforeFrame, nextFrame, frames, frames, pts, endPts, rawNext >= timeline.bFrame)
             if (rawNext >= timeline.bFrame) {
                 logger("LoopPcmSource seam outFrames=" + seamOutFrames)
                 onSeamOutputFrames?.invoke(seamOutFrames)
@@ -243,6 +253,53 @@ class LoopingPcmSourceCore(
         ReadResult(frames = frames, ptsUs = pts, data = data)
     }
 
+    /** 会话式读取:只按样本序号取 N 帧,跨 B 时用取模后的样本序号 seek 一次(不重建会话)。 */
+    private fun sessionReadLocked(maxBytes: Int): ReadResult? {
+        if (released || lastError != null) return null
+        val bpf = timeline.bytesPerFrame
+        val maxFrames = (maxBytes / bpf).toInt().coerceAtLeast(0)
+        if (maxFrames <= 0) return null
+        val before = nextFrame
+        val toB = (timeline.bFrame - before).coerceAtLeast(0L)
+        val frames = minOf(maxFrames.toLong(), toB).toInt()
+        if (frames <= 0) {
+            nextFrame = timeline.normalizeFrame(before)
+            session?.seekToSample(nextFrame)
+            return null
+        }
+        val out = ByteArray(frames * bpf)
+        val got = try {
+            session!!.readFrames(out, frames)
+        } catch (t: Throwable) {
+            lastError = "session read failed sr=" + timeline.sampleRate +
+                " ch=" + timeline.channels + " type=" + t.javaClass.name +
+                " msg=" + (t.message ?: "")
+            logger("LoopPcmSource session read failed: " + lastError)
+            return null
+        }
+        if (got <= 0) {
+            logger("LoopPcmSource session read returned 0 sr=" + timeline.sampleRate +
+                " ch=" + timeline.channels + " frames=" + frames)
+            return null
+        }
+        val data = if (got == frames) out else out.copyOf(got * bpf)
+        val pts = ptsBaseUs + framesToUs(emittedFrames)
+        val endPts = pts + framesToUs(got.toLong())
+        emittedFrames += got.toLong()
+        totalReadFrames += got.toLong()
+        var rawNext = before + got
+        val seam = rawNext >= timeline.bFrame
+        nextFrame = timeline.normalizeFrame(rawNext)
+        if (seam) {
+            // 只把会话移到 A;不重建 codec。
+            session.seekToSample(nextFrame)
+            onSeamOutputFrames?.invoke(totalReadFrames)
+        }
+        traceBlockRead(before, nextFrame, frames, got, pts, endPts, seam)
+        if (endPts > traceLastEndPtsUs) traceLastEndPtsUs = endPts
+        return ReadResult(frames = got, ptsUs = pts, data = data)
+    }
+
     /**
      * 对外时间轴 seek。
      *
@@ -262,6 +319,14 @@ class LoopingPcmSourceCore(
         cache.playheadBlock = block
         cache.retryFailed(block)
         cache.trimToBudget(block)
+        try {
+            session?.seekToSample(nextFrame)
+        } catch (t2: Throwable) {
+            lastError = "session seek failed sr=" + timeline.sampleRate +
+                " ch=" + timeline.channels + " type=" + t2.javaClass.name +
+                " msg=" + (t2.message ?: "")
+            logger("LoopPcmSource session seek failed: " + lastError)
+        }
         pendingDiscontinuityUs = t
         // seek 后是新的时间轴:重置源侧重叠基线,避免把正常 seek 报成 overlap。
         traceLastEndPtsUs = Long.MIN_VALUE
@@ -275,6 +340,7 @@ class LoopingPcmSourceCore(
      * @return true = 本次推进了解码（解码成功/失败跳过/预取）；false = 无事可做或当前块正在解码
      */
     fun pumpDecode(): Boolean {
+        if (session != null) return false
         synchronized(decodeLock) {
             var target: Int? = null
             var skipped = false
@@ -306,6 +372,7 @@ class LoopingPcmSourceCore(
      * 连续 READY 块从 [nextFrame] 开始，遇到第一个非 READY 块停止。
      */
     fun nextLoadPositionUs(): Long? = synchronized(lock) {
+        if (session != null) return null
         if (!needsDecodeLocked()) return null
         val current = timeline.blockIndexForFrame(nextFrame)
         var block = current
@@ -328,6 +395,9 @@ class LoopingPcmSourceCore(
 
     /** 当前块 + 已就绪的连续块能覆盖到的 PTS 末尾。 */
     fun bufferedEndUs(): Long = synchronized(lock) {
+        if (session != null) {
+            return ptsBaseUs + framesToUs(emittedFrames + timeline.sampleRate * 2L)
+        }
         var frame = nextFrame
         var aheadFrames = 0L
         var guard = 0
@@ -352,6 +422,7 @@ class LoopingPcmSourceCore(
         val step = minOf(deltaFrames, timeline.loopFrames)
         emittedFrames += step
         nextFrame = timeline.normalizeFrame(nextFrame + step)
+        session?.seekToSample(nextFrame)
         cache.trimToBudget(timeline.blockIndexForFrame(nextFrame))
         // skipData 是 renderer 的正常丢样本(启动/latency),不是 seek;
         // 绝不能报 discontinuity,否则 Media3 会反复 flush/重建,SEAM 下 PTS 会来回跳。
@@ -363,8 +434,12 @@ class LoopingPcmSourceCore(
             released = true
             cache.clear()
         }
-        // 常驻顺序 provider 由本 core 独占时显式释放(回退分块路的 MediaCodec)。
-        (provider as? ReleasablePcmRangeProvider)?.release()
+        // 常驻顺序 provider / 会话由本 core 独占时显式释放。
+        if (session != null) {
+            session.release()
+        } else {
+            (provider as? ReleasablePcmRangeProvider)?.release()
+        }
     }
 
     private fun maybeLogCacheLocked() {
@@ -434,16 +509,9 @@ class LoopingPcmSourceCore(
         // 常驻顺序 provider:块 k+1 从块 k 的末尾样本继续,不做 preroll/trim;
         // 独立 provider 才用 250ms 预热区裁掉 codec priming。
         val sequential = sequentialProvider || provider is PcmResidentRangeProvider
-        val decodeStartUs = if (sequential) {
-            startUs
-        } else {
-            (startUs - DECODE_PREROLL_US).coerceAtLeast(0L)
-        }
-        val dropFrames = if (sequential) {
-            0L
-        } else {
-            Pcm16Frames.frameAtOrAfterUs(startUs - decodeStartUs, timeline.sampleRate)
-        }
+        val decodeStartUs = if (sequential) startUs else (startUs - DECODE_PREROLL_US).coerceAtLeast(0L)
+        var dropFrames = if (sequential) 0L
+        else Pcm16Frames.frameAtOrAfterUs(startUs - decodeStartUs, timeline.sampleRate)
         val expectedFrames = timeline.blockFrames(block)
         var error: String? = null
         var segment: com.zjr.hesimusic.loop.analysis.Pcm16Segment? = null
@@ -526,6 +594,33 @@ class LoopingPcmSourceCore(
         }
     }
 
+    /** 每个块边界一行对账:请求/返回/cursor/PTS/源位置/wrap。 */
+    private fun traceBlockRead(
+        cursorBefore: Long,
+        cursorAfter: Long,
+        requested: Int,
+        returned: Int,
+        ptsBeforeUs: Long,
+        ptsAfterUs: Long,
+        wrap: Boolean,
+    ) {
+        if (!LoopBlockTrace.enabled) return
+        val block = timeline.blockIndexForFrame(cursorBefore)
+        if (!wrap && block == traceBlockIndex) return
+        LoopBlockTrace.record(
+            block = block,
+            requested = requested,
+            returned = returned,
+            cursorBefore = cursorBefore,
+            cursorAfter = cursorAfter,
+            ptsBeforeUs = ptsBeforeUs,
+            ptsAfterUs = ptsAfterUs,
+            wrap = wrap,
+            shortRead = returned < requested,
+        )
+        traceBlockIndex = block
+    }
+
     private fun framesToUs(frames: Long): Long =
         frames * 1_000_000L / timeline.sampleRate
 
@@ -533,10 +628,12 @@ class LoopingPcmSourceCore(
         /** 没有待报告的 discontinuity(media3 侧转成 C.TIME_UNSET)。 */
         const val NO_DISCONTINUITY: Long = Long.MIN_VALUE
 
+        /** 块解码预热，裁掉后避免 MediaCodec priming 污染块首。 */
+        const val DECODE_PREROLL_US: Long = 250_000L
+
         /** 当前 + 预取块预算（SOURCE 路径显式传 6）。 */
         const val DEFAULT_PREFETCH_BLOCKS: Int = 2
 
-        /** 块解码预热，裁掉后避免 MediaCodec priming 污染块首。 */
-        const val DECODE_PREROLL_US: Long = 250_000L
+
     }
 }

@@ -177,7 +177,8 @@ class LoopingPcmExtractor(
                     " block=" + core.currentBlockIndex() +
                     " remainingFrames=" + core.currentBlockRemainingFrames() +
                     " blockState=" + core.currentBlockState() +
-                    " cursorFrames=" + core.currentFrame(),
+                    " cursorFrames=" + core.currentFrame() +
+                    " nextFrame=" + core.currentFrame() + " advanceBy=framesValid",
             )
         }
         val nowLog = System.currentTimeMillis()
@@ -235,12 +236,21 @@ class LoopingPcmExtractor(
     private fun logThrottle(now: Long, emitted: Long, allowed: Long, why: String) {
         if (now - lastThrottleLogMs < 5_000L) return
         lastThrottleLogMs = now
+        val actualAhead = (emitted - emittedBaseFrames - activeElapsedMs * timeline.sampleRate / 1000L).toDouble() /
+            timeline.sampleRate
         logger(
             "read throttle why=" + why + " emitted=" + emitted +
                 " allowed=" + allowed +
-                " aheadOfRealtime=" + String.format("%.2f", (emitted - activeElapsedMs * timeline.sampleRate / 1000L).toDouble() / timeline.sampleRate) + "s" +
+                " base=" + emittedBaseFrames +
+                " activeMs=" + activeElapsedMs +
+                " actualAhead=" + String.format("%.2f", actualAhead) + "s" +
                 " queueGuard=true",
         )
+        // 预算按帧计算,正常永不超过 MAX_AHEAD+一点抖动;出现 950s 说明基准算错,必须显式报警。
+        if (actualAhead > MAX_AHEAD_SECONDS + 5L) {
+            logger("read throttle-ahead-invalid actualAhead=" + actualAhead + " emitted=" + emitted +
+                " base=" + emittedBaseFrames + " activeMs=" + activeElapsedMs)
+        }
     }
 
     private fun sleepQuietly(ms: Long) {

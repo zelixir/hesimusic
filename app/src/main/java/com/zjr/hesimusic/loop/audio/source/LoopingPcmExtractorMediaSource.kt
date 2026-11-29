@@ -65,8 +65,6 @@ object LoopingPcmExtractorMediaSource {
         prefetchBlocks: Int = SOURCE_PREFETCH_BLOCKS,
         onSeamOutputFrames: ((Long) -> Unit)? = null,
         ringBudgetDivisor: Long = RingBandSource.BUDGET_DIVISOR_MAIN,
-        /** 回退分块路专用:顺序续解 provider,避免每块重建 codec 造成 -8..+7 帧错位。 */
-        fallbackProvider: PcmRangeProvider? = null,
         /** 00029：入口预热建源时把块解码线程降为 BACKGROUND。 */
         backgroundDecode: Boolean = false,
     ): MediaSource {
@@ -108,7 +106,7 @@ object LoopingPcmExtractorMediaSource {
                 " divisor=" + ringBudgetDivisor,
         )
         // 回退分块:优先用常驻顺序会话;没有时退回原 provider。
-        val blockProvider = fallbackProvider ?: if (provider is PcmDecoderRangeProvider) {
+        val blockProvider = if (provider is PcmDecoderRangeProvider) {
             PcmResidentRangeProvider(
                 path = provider.path,
                 expectedSampleRate = timeline.sampleRate,
@@ -123,6 +121,20 @@ object LoopingPcmExtractorMediaSource {
             provider = blockProvider,
             prefetchBlocks = prefetchBlocks,
             sequentialProvider = blockProvider is PcmResidentRangeProvider,
+            // 2.7.4:回滚到 2.7.2 的会话选择,先恢复起播;PcmMediaCodecSession 保留但未接入。
+            session = (blockProvider as? PcmResidentRangeProvider)?.let {
+                FrameSessionCore(
+                    PcmResidentFrameSource(
+                        provider = it,
+                        sampleRate = timeline.sampleRate,
+                        channels = timeline.channels,
+                        frameSamples = if (
+                            (provider as? PcmDecoderRangeProvider)?.path
+                                ?.substringAfterLast('.', "")?.lowercase() in setOf("aac", "m4a")
+                        ) 1024 else 1152,
+                    ),
+                )
+            },
         ).also {
             it.onSeamOutputFrames = onSeamOutputFrames
         }
