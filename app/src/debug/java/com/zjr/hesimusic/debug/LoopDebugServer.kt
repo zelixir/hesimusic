@@ -32,6 +32,7 @@ import com.zjr.hesimusic.service.MusicNavigationPolicy
 import com.zjr.hesimusic.loop.analysis.AnalysisState
 import com.zjr.hesimusic.loop.analysis.LoopAnalysisManager
 import com.zjr.hesimusic.loop.analysis.LoopCandidateKt
+import com.zjr.hesimusic.loop.analysis.AnalysisDecodeHooks
 import com.zjr.hesimusic.loop.analysis.ParallelDecodeHooks
 import com.zjr.hesimusic.service.LibraryQueueTarget
 import com.zjr.hesimusic.ui.loop.PreviewProbe
@@ -1633,6 +1634,10 @@ object LoopDebugServer {
         }
         val decoder = d.pcmDecoder()
         decoder.clearParallelCaches()
+        // issue 00037:本端点比较"真实解码"结果,必须绕过整曲分析解码缓存,
+        // 否则第二次 decodeMono 直接命中缓存(serial/parallel 两次拿到同一份 PCM)。
+        AnalysisDecodeHooks.disableCache = true
+        decoder.clearDecodeCache()
         val out = linkedMapOf<String, Any?>(
             "path" to path,
             "requestedSegments" to segments,
@@ -1700,6 +1705,7 @@ object LoopDebugServer {
         } finally {
             ParallelDecodeHooks.disableParallel = false
             ParallelDecodeHooks.segmentCountOverride = null
+            AnalysisDecodeHooks.disableCache = false
         }
     }
 

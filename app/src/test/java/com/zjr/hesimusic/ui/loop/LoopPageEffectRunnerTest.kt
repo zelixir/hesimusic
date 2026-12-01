@@ -180,17 +180,17 @@ class LoopPageEffectRunnerTest {
             state = next
         }
 
-        // 每次点击:一次 SeekTo(B−5s) + 一次 Play(同批 SeekTo 后 seek=false,不二次 raw seek)
+        // 每次点击:一次 SeekTo(B−3s) + 一次 Play(同批 SeekTo 后 seek=false,不二次 raw seek)
         // + M3′ 预填新窗口(issue 00032;矩阵夹具引擎关闭)。
         assertEquals(
             listOf(
                 "cancelPrefill",
-                "seek:45000",
-                "play:SEAM:45000:false",
+                "seek:47000",
+                "play:SEAM:47000:false",
                 "startPrefill:10000000-50000000",
                 "cancelPrefill",
-                "seek:45000",
-                "play:SEAM:45000:false",
+                "seek:47000",
+                "play:SEAM:47000:false",
                 "startPrefill:10000000-50000000",
             ),
             host.calls,

@@ -446,7 +446,7 @@ adb shell settings put global hesi_loop_source_mode 0   # M3′（默认）
 - SOURCE 的 FULL 从 **A** 起播（数据源时间轴 T=0 对应 A，前奏不参与循环）；
   UI 已在该模式下提示。需要严格“从前奏 0 起播”请切回 M3′。
 - LOOP_ONLY：从 A 起。
-- SEAM：从 B−5s 起（数据源 T=L−5s，显示仍 B−5s）。
+- SEAM：从 B−3s 起（数据源 T=L−3s，显示仍 B−3s）。
 - FREE/M3_PRIME：原路径完全不变。
 
 ### 6.4 改动的文件

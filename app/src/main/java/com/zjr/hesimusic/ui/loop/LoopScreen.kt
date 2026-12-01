@@ -596,16 +596,30 @@ private fun ResultContent(
     // 拖拽只在首次进入某个手柄时发 Start,之后发 Move;松手统一 End + CommitWindow。
     var dragHandle by remember { mutableStateOf<LoopHandle?>(null) }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 内容区可滚动；底部动作区固定在首屏（见下方 Surface）。
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+    // 动作区点击:逐条沿用固定底栏时代的调用路径(确认/退出/重分析/取消最终结果/删除/返回),
+    // 只改布局位置,不改行为。
+    fun onResultAction(action: LoopResultAction) {
+        when (action) {
+            LoopResultAction.CONFIRM_AND_SAVE ->
+                viewModel.confirmAndSave { saved -> onSavedAndPlay(saved) }
+            LoopResultAction.EXIT_SEAMLESS -> onExitSeamless?.invoke()
+            LoopResultAction.REANALYZE -> viewModel.startAnalysis()
+            LoopResultAction.DEMOTE -> viewModel.dispatch(LoopPageEvent.Demote)
+            LoopResultAction.DELETE -> showDeleteDialog = true
+            LoopResultAction.BACK -> viewModel.dispatch(LoopPageEvent.Back)
+        }
+    }
+
+    // 结果页只有**一条**可滚动内容流:动作区(确认并保存 / 退出无缝循环 / ...)是它的
+    // 最后一块,跟随滚动、滚到底才可见 —— 不再用固定底栏(Scaffold bottomBar /
+    // Box(align = BottomCenter))占用首屏空间。
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
                 song?.title ?: "未知曲目",
@@ -651,7 +665,7 @@ private fun ResultContent(
                         LoopHandle.B -> viewModel.dispatch(LoopPageEvent.DragBEnd)
                     }
                     // 只有真的拖过手柄才提交窗口;没拖过的"点一下"绝不能 CommitWindow
-                    // (否则播放头会退回模式起点:SEAM=B−5s,B 点左侧 —— issue 00023 用户报告的现象)。
+                    // (否则播放头会退回模式起点:SEAM=B−3s,B 点左侧 —— issue 00023 用户报告的现象)。
                     viewModel.dispatch(LoopPageEvent.CommitWindow)
                 }
             },
@@ -781,7 +795,7 @@ private fun ResultContent(
                 Text("◀ A", fontSize = 12.sp, maxLines = 1)
             }
             TextButton(onClick = { viewModel.seekToSeam() }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Text("◀ B−5s", fontSize = 12.sp, maxLines = 1)
+                Text("◀ B−3s", fontSize = 12.sp, maxLines = 1)
             }
         }
 
@@ -824,14 +838,11 @@ private fun ResultContent(
             Text("●", color = loopRatioColor(loopRatio), fontSize = 12.sp)
         }
 
-        } // 内容区结束
-
-        // 底部动作区固定在首屏（不随内容滚动）：
+        // 动作区:内容流的最后一块,跟随滚动(按钮顺序/间距/点击行为与原固定底栏一致)。
         // 循环态下多出的“退出无缝循环”不再把“取消最终结果”推出可视区。
         Surface(
             modifier = Modifier.fillMaxWidth(),
             tonalElevation = 3.dp,
-            shadowElevation = 8.dp,
             color = MaterialTheme.colorScheme.surface,
         ) {
             Column(
@@ -840,67 +851,29 @@ private fun ResultContent(
                     .padding(top = 8.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Button(
-                        onClick = { viewModel.confirmAndSave { saved -> onSavedAndPlay(saved) } },
-                        modifier = Modifier.weight(1f),
+                // 行/列口径来自纯函数 LoopResultActionLayout.rows(可 JVM 单测),
+                // 渲染只负责把动作落到原来的点击路径上。
+                LoopResultActionLayout.rows(
+                    showExitSeamless = onExitSeamless != null,
+                    confirmed = confirmed,
+                    hasCandidates = candidates.isNotEmpty(),
+                ).forEach { row ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("确认并保存", maxLines = 1)
-                    }
-                    if (onExitSeamless != null) {
-                        OutlinedButton(
-                            onClick = onExitSeamless,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("退出无缝循环", maxLines = 1, fontSize = 12.sp)
+                        row.forEach { action ->
+                            ResultActionButton(
+                                action = action,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onResultAction(action) },
+                            )
                         }
-                    }
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    OutlinedButton(onClick = { viewModel.startAnalysis() }, modifier = Modifier.weight(1f)) {
-                        Text("重新分析", maxLines = 1)
-                    }
-                    if (confirmed) {
-                        OutlinedButton(
-                            onClick = { viewModel.dispatch(LoopPageEvent.Demote) },
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        ) {
-                            Text("取消最终结果", maxLines = 1, fontSize = 12.sp)
-                        }
-                    }
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    // 「删除分析结果」:仅确有结果(候选已加载/已落库)时出现;
-                    // 删除持久化成功后由 VM effect runner 发 NavigateBack。
-                    if (candidates.isNotEmpty()) {
-                        OutlinedButton(
-                            onClick = { showDeleteDialog = true },
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        ) {
-                            Text("删除分析结果", maxLines = 1, fontSize = 12.sp)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = { viewModel.dispatch(LoopPageEvent.Back) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("返回", maxLines = 1)
                     }
                 }
             }
         }
-    } // 外层 Column 结束
+    } // 可滚动内容流结束
 
     if (showCandidateSheet) {
         // skipPartiallyExpanded:打开即全展开,避免部分展开↔全展开中间态闪烁。
@@ -1023,10 +996,48 @@ private fun ResultContent(
     }
 }
 
+/**
+ * 结果页动作按钮:主/描边、危险色、小字号都由 [LoopResultAction] 描述,
+ * 渲染只做形态映射 —— 文案与字号与固定底栏版本逐字一致。
+ */
+@Composable
+private fun ResultActionButton(
+    action: LoopResultAction,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    if (action.primary) {
+        Button(onClick = onClick, modifier = modifier) {
+            ActionLabel(action)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            modifier = modifier,
+            colors = if (action.danger) {
+                ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+            } else {
+                ButtonDefaults.outlinedButtonColors()
+            },
+        ) {
+            ActionLabel(action)
+        }
+    }
+}
+
+@Composable
+private fun ActionLabel(action: LoopResultAction) {
+    if (action.smallText) {
+        Text(action.label, maxLines = 1, fontSize = 12.sp)
+    } else {
+        Text(action.label, maxLines = 1)
+    }
+}
+
 private fun modeHint(mode: PreviewMode): String = when (mode) {
     PreviewMode.FULL -> "从前奏开始播放,越过 B 点由音频管线无缝回到 A —— 即正式播放的实际效果"
     PreviewMode.LOOP_ONLY -> "只在 A↔B 区间内循环播放"
-    PreviewMode.SEAM -> "从 B 点前 5 秒起播,重点检查 B→A 的接缝是否自然"
+    PreviewMode.SEAM -> "从 B 点前 3 秒起播,重点检查 B→A 的接缝是否自然"
     PreviewMode.FREE -> "自由播放,不循环(适合完整听一遍)"
 }
 
@@ -1266,7 +1277,7 @@ private fun WaveformCanvas(
                             return@awaitEachGesture
                         }
                         // 按在手柄命中区:先不急着当拖动 —— 没移动的"点一下"必须当 seek,
-                        // 否则松手只会 CommitWindow,把播放头退回模式起点(SEAM = B−5s)。
+                        // 否则松手只会 CommitWindow,把播放头退回模式起点(SEAM = B−3s)。
                         down.consume()
                         val slopPx = handleTouchPx / 6f
                         var dragged = false

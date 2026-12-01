@@ -44,7 +44,7 @@
     要切换到的候选序号(1-based,对应 UI 的 "#N";默认 3,issue 00035 的现场候选)。
 
 .PARAMETER DurationMs
-    接缝检查采样时长(默认 20000;接缝检查本身是 B−5s 起播,5s 后过 B)。
+    接缝检查采样时长(默认 20000;接缝检查本身是 B−3s 起播,3s 后过 B)。
 
 .PARAMETER OutDir
     取证产物目录(默认 e2e-artifacts/preview-audio)。
@@ -293,8 +293,8 @@ if (-not (Get-Preview).isPlaying) {
     if (-not (Tap-Desc "播放")) { Fail "找不到播放按钮" }
     Start-Sleep -Milliseconds 1000
 }
-# 先回到一个稳定位置:点「◀ B−5s」让指针停在接缝起点附近,避免从 B 之后开始。
-$null = Tap-Text "◀ B−5s"
+# 先回到一个稳定位置:点「◀ B−3s」让指针停在接缝起点附近,避免从 B 之后开始。
+$null = Tap-Text "◀ B−3s"
 Start-Sleep -Milliseconds 1200
 
 $pointerJsonl = Join-Path $RunDir "pointer.jsonl"

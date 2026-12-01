@@ -41,8 +41,8 @@ class PreviewArmEnginePolicyTest {
         val b = 30_000L
         // LOOP_ONLY：A 前 300ms 预卷（PreviewStartPlan 的既定口径）。
         assertEquals(9_700L, PreviewArmEnginePolicy.rebuildStartMs(PreviewMode.LOOP_ONLY, a, b))
-        // SEAM：max(A, B-5s)。
-        assertEquals(25_000L, PreviewArmEnginePolicy.rebuildStartMs(PreviewMode.SEAM, a, b))
+        // SEAM：max(A, B-3s)。
+        assertEquals(27_000L, PreviewArmEnginePolicy.rebuildStartMs(PreviewMode.SEAM, a, b))
         // FULL / FREE：展示口径起点 0。
         assertEquals(0L, PreviewArmEnginePolicy.rebuildStartMs(PreviewMode.FULL, a, b))
         assertEquals(0L, PreviewArmEnginePolicy.rebuildStartMs(PreviewMode.FREE, a, b))

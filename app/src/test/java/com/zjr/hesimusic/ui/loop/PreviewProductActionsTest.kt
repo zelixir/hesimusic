@@ -150,7 +150,7 @@ class PreviewProductActionsTest {
     private fun stopStartMs(state: LoopPageState.Ready): Long = when (state.mode) {
         LoopPageMode.FULL -> 0L
         LoopPageMode.LOOP_ONLY -> state.aMs
-        LoopPageMode.SEAM -> maxOf(state.aMs, state.bMs - 5_000L)
+        LoopPageMode.SEAM -> maxOf(state.aMs, state.bMs - LoopPageReducer.SEAM_LEAD_MS)
         LoopPageMode.FREE -> 0L
     }
 

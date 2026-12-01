@@ -122,24 +122,29 @@ class PreviewStartPlanTest {
     // ------------------------------------------------------------ 接缝检查 SEAM
 
     @Test
-    fun seamStartsFiveSecondsBeforeBAndWrapsToA() {
+    fun seamStartsThreeSecondsBeforeBAndWrapsToA() {
         val w = window()
         assertTrue(PreviewStartPlan.usesSource(PreviewMode.SEAM, w, sourceModeEnabled = true))
 
-        // 展示起点 = B−5s；SOURCE 落点 T = (B−5s) − A。
-        assertEquals(bMs - 5_000L, PreviewStartPlan.displayStartMs(PreviewMode.SEAM, aMs, bMs))
+        // 展示起点 = B−3s；SOURCE 落点 T = (B−3s) − A。
+        assertEquals(bMs - 3_000L, PreviewStartPlan.displayStartMs(PreviewMode.SEAM, aMs, bMs))
+        assertEquals(
+            "起点必须与唯一常量同源(B−3s)",
+            bMs - PreviewStartPlan.SEAM_LEAD_MS,
+            PreviewStartPlan.displayStartMs(PreviewMode.SEAM, aMs, bMs),
+        )
         val t0 = PreviewStartPlan.sourceStartMs(PreviewMode.SEAM, aMs, bMs, w)
-        assertEquals(bMs - 5_000L - aMs, t0)
-        assertEquals(us(bMs - 5_000L), LoopSourceProjection.displayUs(us(t0), w))
+        assertEquals(bMs - 3_000L - aMs, t0)
+        assertEquals(us(bMs - 3_000L), LoopSourceProjection.displayUs(us(t0), w))
 
         // 播到 B 即折回 A（第一次回绕 B→A）。
-        assertEquals(us(aMs), LoopSourceProjection.displayUs(us(t0) + us(5_000L), w))
-        assertNotEquals(0L, LoopSourceProjection.displayUs(us(t0) + us(5_000L), w))
+        assertEquals(us(aMs), LoopSourceProjection.displayUs(us(t0) + us(3_000L), w))
+        assertNotEquals(0L, LoopSourceProjection.displayUs(us(t0) + us(3_000L), w))
     }
 
     @Test
     fun seamOnShortWindowStartsAtA() {
-        // B−5s < A：落点取 A，仍在循环区内。
+        // B−3s < A：落点取 A，仍在循环区内。
         val a = 60_000L
         val b = 63_000L
         assertEquals(a, PreviewStartPlan.displayStartMs(PreviewMode.SEAM, a, b))

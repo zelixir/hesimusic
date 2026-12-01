@@ -29,7 +29,8 @@ class DecodeEquivalenceTest {
     fun sessionBlocksEqualFullDecode() {
         val file = probeFile()
         assumeTrue("put a real mp3 at /sdcard/Music/probe-prbs.mp3", file.isFile)
-        val decoder = PcmDecoder()
+        // PcmDecoder 需要 Context(MediaExtractor content: URI 用);这里用 targetContext。
+        val decoder = PcmDecoder(InstrumentationRegistry.getInstrumentation().targetContext)
         val full = runBlocking { decoder.decodePcm16Range(file.absolutePath, 0L, 180_000_000L) }
         val session = PcmMediaCodecSession(file.absolutePath, full.sampleRate, full.channels)
         try {

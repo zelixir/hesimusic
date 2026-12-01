@@ -1086,7 +1086,7 @@ class LoopViewModel @Inject constructor(
     private fun modeStartMs(mode: LoopPageMode, aMs: Long, bMs: Long): Long = when (mode) {
         LoopPageMode.FULL -> 0L
         LoopPageMode.LOOP_ONLY -> (aMs - PreviewPlayer.LOOP_PREROLL_MS).coerceAtLeast(0L)
-        // 极短循环段 B−5s < A 时取 A,与 reducer/PreviewPlayer 保持一致。
+        // 极短循环段 B−3s < A 时取 A,与 reducer/PreviewPlayer 保持一致。
         LoopPageMode.SEAM -> maxOf(aMs, bMs - PreviewPlayer.SEAM_LEAD_MS)
         LoopPageMode.FREE -> 0L
     }
@@ -1141,7 +1141,7 @@ class LoopViewModel @Inject constructor(
         dispatch(LoopPageEvent.Seek(ready.aMs))
     }
 
-    /** 跳到 B−5s(接缝检查起点)。 */
+    /** 跳到 B−3s(接缝检查起点)。 */
     fun seekToSeam() {
         val ready = _pageState.value as? LoopPageState.Ready ?: return
         dispatch(

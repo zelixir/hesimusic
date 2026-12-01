@@ -110,7 +110,7 @@ SwitchMode(SEAM)/SwitchMode(FULL),所以矩阵事件夹具为 28 个。
 | DragAStart/DragAMove/DragAEnd | Ready | 只改视觉 A;Start 要求 drag=Idle,Move/End 要求正在拖 A;End 回到 Idle,不发副作用 |
 | DragBStart/DragBMove/DragBEnd | Ready | 同上,手柄 B |
 | CommitWindow | Ready | 应用当前 A/B;播放中/等待预填 -> AwaitingPrefill;effects=[CancelPrefill, StartPrefill(新窗口), SeekTo(模式起点)] |
-| SwitchMode(mode) | Ready | 拖拽中 no-op;其余情况(含同模式重复点击)统一 -> Playing + [SeekTo(目标), Play(mode,目标)]。SEAM 目标 = max(A, B−5s);重复点接缝检查每次都回到 B−5s 重新起播(00008 用户口径) |
+| SwitchMode(mode) | Ready | 拖拽中 no-op;其余情况(含同模式重复点击)统一 -> Playing + [SeekTo(目标), Play(mode,目标)]。SEAM 目标 = max(A, B−3s);重复点接缝检查每次都回到 B−3s 重新起播(00008 用户口径) |
 | TogglePlay | Ready | Playing/AwaitingPrefill -> Paused + Pause;Paused/Stopped -> Playing + Play(mode,当前位置) |
 | Tick(positionMs) | Ready | 更新展示位置(clamp);不改播放状态、不发 effect |
 | PrefillStarted | Ready | NotStarted/Failed -> InProgress(0);已在 InProgress/Ready -> no-op |
@@ -153,7 +153,7 @@ CancelPrefill -> StartPrefill(新窗口) -> SeekTo(起点);预填完成后由 Pr
 6. playback is AwaitingPrefill => prefill is InProgress。因此一定存在后续
    PrefillReady/PrefillFailed 把状态带回 Playing 并补发 Play;不允许"位置在动但无输出";
 7. 同一模式重复 SwitchMode 不是 no-op:每次都重新 SeekTo 到模式起点并 Play;
-   SEAM 起点 = max(A, B−5s);同批 SeekTo 后的 Play 必须 seek=false(一次点击只 seek 一次,00008);
+   SEAM 起点 = max(A, B−3s);同批 SeekTo 后的 Play 必须 seek=false(一次点击只 seek 一次,00008);
 8. ConfirmAndSave 不检查 prefill,预填未开始/进行中/AwaitingPrefill 都能保存;
 9. 所有非法/过期/重复事件返回同一个 state 实例 + 空 effect。
 
@@ -191,9 +191,9 @@ CancelPrefill -> StartPrefill(新窗口) -> SeekTo(起点);预填完成后由 Pr
 
 | 用例 | 断言 |
 |---|---|
-| issue00008_repeatedSeamSwitchAlwaysReturnsToBMinusFiveSeconds | 每次 SwitchMode(SEAM)(第一次、第二次、tick 后第三次)都产生 SeekTo(55_000ms) + Play(SEAM,55_000ms),位置回到 B−5s;任何一次都不得 seek 到 45_000ms(区段中间) |
-| issue00008_pausedSeamSwitchRestartsAtBMinusFiveSeconds | 暂停后重新点接缝检查,仍从 B-5s 起,且只 seek 一次 |
-| seamStartClampsToAWhenLoopShorterThanFiveSeconds | 极短循环段(A=30s,B=32s)点接缝检查,目标取 max(A,B−5s)=A |
+| issue00008_repeatedSeamSwitchAlwaysReturnsToBMinusThreeSeconds | 每次 SwitchMode(SEAM)(第一次、第二次、tick 后第三次)都产生 SeekTo(57_000ms) + Play(SEAM,57_000ms),位置回到 B−3s;任何一次都不得 seek 到 45_000ms(区段中间) |
+| issue00008_pausedSeamSwitchRestartsAtBMinusThreeSeconds | 暂停后重新点接缝检查,仍从 B-3s 起,且只 seek 一次 |
+| seamStartClampsToAWhenLoopShorterThanThreeSeconds | 极短循环段(A=30s,B=32s)点接缝检查,目标取 max(A,B−3s)=A |
 | issue00009_selectCandidateWhilePlayingNeverPausesAndPlaysAfterPrefillReady | 播放中换候选:effects 不含 Pause,含 CancelPrefill + StartPrefill(新窗口) + SeekTo;状态 AwaitingPrefill;tick 后仍 AwaitingPrefill;PrefillReady 必然产出 Play(mode, resumeAt) |
 | issue00009_commitWindowWhilePlayingNeverPausesAndPlaysAfterPrefillReady | 播放中拖 A 松手并提交:effects 不含 Pause;状态 AwaitingPrefill;PrefillReady 必然 Play |
 | prefillFailureWhileAwaitingFallsBackToPlayInsteadOfStayingSilent | 预填失败也不能静默:补发 Play + Toast,状态回 Playing |
@@ -215,18 +215,18 @@ PreviewPlayer.play 每次都:
     seekRaw(startMs.coerceIn(0L, duration))
     p.play()
 
-seekRaw 会把展示口径的 B-5s 经 LoopPosition.rawSeekUs(targetUs, window, currentRawUs)
+seekRaw 会把展示口径的 B-3s 经 LoopPosition.rawSeekUs(targetUs, window, currentRawUs)
 映射到"当前轮次"的原始位置(A + k*L + (target-A))。重复点击会再次走这条映射;
 当 currentRawUs 来自 sink 的 controller.positionUs(重放态)或刚好跨轮时,k 的取值
-会让落点漂到区段中间,而不是 B-5s。同时 degradeRetryUsed = false 把一次性降级补环
+会让落点漂到区段中间,而不是 B-3s。同时 degradeRetryUsed = false 把一次性降级补环
 也重置了,进一步放大"每次点击都重新 seek"的行为。
 
-模型层修正(用户口径:重复点击必须每次都回到 B−5s):
+模型层修正(用户口径:重复点击必须每次都回到 B−3s):
 
-- 每次 SwitchMode(SEAM) 都产生 SeekTo(max(A, B−5s)) + Play(SEAM, max(A, B−5s));
+- 每次 SwitchMode(SEAM) 都产生 SeekTo(max(A, B−3s)) + Play(SEAM, max(A, B−3s));
 - effect runner 执行同批 SeekTo 后,Play 以 seek=false 调用 playFromCurrent,不再走
   rawSeekUs 的第二次映射;一次点击只 seek 一次,不 release 播放器;
-- 模型从不产生"区段中间"的 seek 目标;极短循环段 B−5s < A 时取 A。
+- 模型从不产生"区段中间"的 seek 目标;极短循环段 B−3s < A 时取 A。
 
 ### 7.2 00009:播放中改候选/重准备缓冲后完全没有声音
 
@@ -427,11 +427,11 @@ LoopScreen 现在只 collect 一次 pageState + peaks + song + notice;播放器�
 
 ### 11.3 00008 / 00009 真机应看到的行为
 
-00008(重复点接缝检查,用户口径:每次都回 B−5s):
-- 第一次点「接缝检查」:从 B−5s 起播;
-- 第二次及之后点同一模式:仍然 SeekTo(B−5s) + Play,播放位置回到 B−5s;
+00008(重复点接缝检查,用户口径:每次都回 B−3s):
+- 第一次点「接缝检查」:从 B−3s 起播;
+- 第二次及之后点同一模式:仍然 SeekTo(B−3s) + Play,播放位置回到 B−3s;
 - 每次点击只 seek 一次:runner 的 Play 以 seek=false 执行,不会二次 raw seek,也不 release 播放器;
-- 极短循环段 B−5s < A 时落点取 A;
+- 极短循环段 B−3s < A 时落点取 A;
 - logcat 不应出现"第二次 seek 到区段中间"的落点。
 
 00009(播放中改候选):

@@ -18,7 +18,7 @@ sealed interface WaveformRelease {
  * 根因不是"目标映射用了 (target−A) mod L",而是按下点落在 A/B 手柄命中区(24dp)时,
  * 手势进入了"拖手柄"分支;但**手指没有移动**时既不会 DragAStart 也不会 DragAMove,
  * 松手却发了 CommitWindow → reducer 把位置退回"模式起点",于是:
- * - SEAM:模式起点 = B−5s → 指针出现在 **B 点左侧**;
+ * - SEAM:模式起点 = B−3s → 指针出现在 **B 点左侧**;
  * - LOOP_ONLY:模式起点 = A−300ms → 指针跳到 A;
  * - FULL:模式起点 = 0 → 指针跳到 0。
  *

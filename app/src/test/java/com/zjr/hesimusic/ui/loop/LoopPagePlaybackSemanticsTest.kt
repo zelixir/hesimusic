@@ -133,14 +133,14 @@ class LoopPagePlaybackSemanticsTest {
         )
         val ready = next as LoopPageState.Ready
         assertEquals("点接缝检查后指针仍停在最后报告的位置", 35_000L, ready.positionMs)
-        assertEquals("必须请求 seek 到 B−5s", 55_000L, (produced.first { it is LoopPageEffect.SeekTo } as LoopPageEffect.SeekTo).positionMs)
-        assertFalse("不得把 55s 当成已实现的播放位置", ready.positionMs == 55_000L)
+        assertEquals("必须请求 seek 到 B−3s", 57_000L, (produced.first { it is LoopPageEffect.SeekTo } as LoopPageEffect.SeekTo).positionMs)
+        assertFalse("不得把 57s 当成已实现的播放位置", ready.positionMs == 57_000L)
     }
 
     @Test
     fun `prefill finishing does not overwrite the position with a cosmetic target`() {
         val awaiting = ready(
-            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 55_000L),
+            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 57_000L),
             mode = LoopPageMode.SEAM,
             positionMs = 41_000L,
             prefill = PrefillState.InProgress(0.5f),
@@ -152,7 +152,7 @@ class LoopPagePlaybackSemanticsTest {
             41_000L,
             (next as LoopPageState.Ready).positionMs,
         )
-        assertEquals(listOf(LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L)), produced)
+        assertEquals(listOf(LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L)), produced)
     }
 
     @Test
@@ -312,7 +312,7 @@ class LoopPagePlaybackSemanticsTest {
         // 但页面状态仍停在 AwaitingPrefill(播放意图) —— 也必须立刻显示 Paused。
         val awaiting = ready(
             mode = LoopPageMode.SEAM,
-            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 55_000L),
+            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 57_000L),
             positionMs = 41_000L,
             prefill = PrefillState.InProgress(0.4f),
             sourceEngineEnabled = false,

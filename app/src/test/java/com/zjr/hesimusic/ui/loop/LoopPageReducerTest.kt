@@ -135,46 +135,46 @@ class LoopPageReducerRegressionTest {
     // ------------------------------------------------------------------ 00008
 
     @Test
-    fun issue00008_repeatedSeamSwitchAlwaysReturnsToBMinusFiveSeconds() {
+    fun issue00008_repeatedSeamSwitchAlwaysReturnsToBMinusThreeSeconds() {
         val (afterFirst, firstEffects) = LoopPageReducer.reduce(
             base,
             LoopPageEvent.SwitchMode(LoopPageMode.SEAM),
         )
-        // 矩阵夹具引擎关闭(M3′):切模式 = 取消旧预填 + SeekTo(B−5s) + Play + 预填新窗口。
+        // 矩阵夹具引擎关闭(M3′):切模式 = 取消旧预填 + SeekTo(B−3s) + Play + 预填新窗口。
         assertEquals(
-            "首次切接缝检查:SeekTo(B−5s) + Play(SEAM,B−5s) + M3′ 预填",
+            "首次切接缝检查:SeekTo(B−3s) + Play(SEAM,B−3s) + M3′ 预填",
             listOf(
                 LoopPageEffect.CancelPrefill,
-                LoopPageEffect.SeekTo(55_000L),
-                LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.SeekTo(57_000L),
+                LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L),
                 LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
             ),
             firstEffects,
         )
         assertTrue("不得 seek 到区段中间(45s)", 45_000L !in seekTargets(firstEffects))
 
-        // 用户口径:重复点击必须每次回到 B−5s 重新起播,不是 no-op。
+        // 用户口径:重复点击必须每次回到 B−3s 重新起播,不是 no-op。
         val (afterSecond, secondEffects) = LoopPageReducer.reduce(
             afterFirst,
             LoopPageEvent.SwitchMode(LoopPageMode.SEAM),
         )
         assertEquals(
-            "第二次点接缝检查也必须 SeekTo(B−5s) + Play(SEAM,B−5s)",
+            "第二次点接缝检查也必须 SeekTo(B−3s) + Play(SEAM,B−3s)",
             listOf(
                 LoopPageEffect.CancelPrefill,
-                LoopPageEffect.SeekTo(55_000L),
-                LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.SeekTo(57_000L),
+                LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L),
                 LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
             ),
             secondEffects,
         )
         assertTrue("第二次不得 seek 到区段中间(45s)", 45_000L !in seekTargets(secondEffects))
         val secondReady = afterSecond as LoopPageState.Ready
-        // issue 00033:指针**不先跳**到 B−5s,等播放器落地后的采样再更新。
+        // issue 00033:指针**不先跳**到 B−3s,等播放器落地后的采样再更新。
         assertEquals("点接缝检查不得先移动指针", 35_000L, secondReady.positionMs)
         assertEquals(PlaybackState.Playing, secondReady.playback)
 
-        // 播放位置 tick 之后再次点「接缝检查」:仍然回到 B−5s。
+        // 播放位置 tick 之后再次点「接缝检查」:仍然回到 B−3s。
         val (afterTick, tickEffects) = LoopPageReducer.reduce(afterSecond, LoopPageEvent.Tick(56_000L))
         assertEquals(emptyList<LoopPageEffect>(), tickEffects)
         assertEquals(56_000L, (afterTick as LoopPageState.Ready).positionMs)
@@ -183,11 +183,11 @@ class LoopPageReducerRegressionTest {
             LoopPageEvent.SwitchMode(LoopPageMode.SEAM),
         )
         assertEquals(
-            "第三次点接缝检查仍回到 B−5s",
+            "第三次点接缝检查仍回到 B−3s",
             listOf(
                 LoopPageEffect.CancelPrefill,
-                LoopPageEffect.SeekTo(55_000L),
-                LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.SeekTo(57_000L),
+                LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L),
                 LoopPageEffect.StartPrefill(LoopWindow(7L, 30_000_000L, 60_000_000L)),
             ),
             thirdEffects,
@@ -197,7 +197,7 @@ class LoopPageReducerRegressionTest {
     }
 
     @Test
-    fun seamStartClampsToAWhenLoopShorterThanFiveSeconds() {
+    fun seamStartClampsToAWhenLoopShorterThanThreeSeconds() {
         val shortLoop = LoopPageMatrix.ready(
             aMs = 30_000L,
             bMs = 32_000L,
@@ -208,7 +208,7 @@ class LoopPageReducerRegressionTest {
             LoopPageEvent.SwitchMode(LoopPageMode.SEAM),
         )
         assertEquals(
-            "B−5s < A 时取 A",
+            "B−3s < A 时取 A",
             listOf(LoopPageEffect.SeekTo(30_000L)),
             effects.filterIsInstance<LoopPageEffect.SeekTo>(),
         )
@@ -220,14 +220,14 @@ class LoopPageReducerRegressionTest {
     }
 
     @Test
-    fun issue00008_pausedSeamSwitchRestartsAtBMinusFiveSeconds() {
+    fun issue00008_pausedSeamSwitchRestartsAtBMinusThreeSeconds() {
         val (paused, pauseEffects) = LoopPageReducer.reduce(base, LoopPageEvent.TogglePlay)
         assertEquals("播放中切换播放键应暂停", listOf(LoopPageEffect.Pause), pauseEffects)
 
         val (_, effects) = LoopPageReducer.reduce(paused, LoopPageEvent.SwitchMode(LoopPageMode.SEAM))
-        assertEquals("暂停态重新点接缝检查仍从 B−5s 起", listOf(55_000L), seekTargets(effects))
+        assertEquals("暂停态重新点接缝检查仍从 B−3s 起", listOf(57_000L), seekTargets(effects))
         assertEquals(
-            listOf(LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L)),
+            listOf(LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L)),
             playEffects(effects),
         )
     }
@@ -433,15 +433,15 @@ class LoopPageReducerRegressionTest {
     fun prefillFailureWhileAwaitingFallsBackToPlayInsteadOfStayingSilent() {
         val awaiting = LoopPageMatrix.ready(
             prefill = PrefillState.InProgress(0.6f),
-            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 55_000L),
+            playback = PlaybackState.AwaitingPrefill(LoopPageMode.SEAM, 57_000L),
             mode = LoopPageMode.SEAM,
-            positionMs = 55_000L,
+            positionMs = 57_000L,
         )
         val (next, effects) = LoopPageReducer.reduce(awaiting, LoopPageEvent.PrefillFailed("decode boom"))
         assertEquals(
             "预填失败也必须补发 Play（降级直通），不得留下“位置在动但无声”",
             listOf(
-                LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L),
                 LoopPageEffect.Toast(LoopPageReducer.PREFILL_FALLBACK_TOAST),
             ),
             effects,
@@ -449,7 +449,7 @@ class LoopPageReducerRegressionTest {
         val nextReady = next as LoopPageState.Ready
         assertEquals(PrefillState.Failed("decode boom"), nextReady.prefill)
         assertEquals(PlaybackState.Playing, nextReady.playback)
-        assertEquals(55_000L, nextReady.positionMs)
+        assertEquals(57_000L, nextReady.positionMs)
     }
 
     // ------------------------------------------------------------------ 非法操作 / 边界
@@ -662,7 +662,7 @@ object LoopPageMatrix {
         "Ready.Seam.Playing" to ready(
             mode = LoopPageMode.SEAM,
             playback = PlaybackState.Playing,
-            positionMs = 55_000L,
+            positionMs = 57_000L,
         ),
     )
 
@@ -726,8 +726,8 @@ object LoopPageMatrix {
     private fun modeStart(mode: LoopPageMode, aMs: Long, bMs: Long): Long = when (mode) {
         LoopPageMode.FULL -> 0L
         LoopPageMode.LOOP_ONLY -> (aMs - 300L).coerceAtLeast(0L)
-        // 极短循环段 B−5s < A 时取 A。
-        LoopPageMode.SEAM -> maxOf(aMs, bMs - 5_000L)
+        // 极短循环段 B−3s < A 时取 A(与生产常量同源)。
+        LoopPageMode.SEAM -> maxOf(aMs, bMs - LoopPageReducer.SEAM_LEAD_MS)
         LoopPageMode.FREE -> 0L
     }
 

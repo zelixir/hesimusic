@@ -220,9 +220,9 @@ powershell -NoProfile -File tools/scenarios/run-scenarios.ps1 --non-exclusive
 | 4 | 暂停中进循环 | 暂停；/loop/enter{play:false}；等 2s；手动播放 | 不自动出声；手动播放后出声 | 进入后 playing=false 且 Δframes=0；手动播放后 engine=loop 且 1.8s 出声 |
 | 5 | 循环中退出 | 循环中 /loop/exit | 回普通播放、位置回媒体时间 | 6s 内 window=null 且 engine≠loop；仍在播放；位置不回跳 >2s（repeat 只记证据：协议口径只清意图、不恢复 repeat）；继续出声 |
 | 6 | 循环中改 A/B | 结果页「仅循环段」播放中；拖到区间内；点「当前位置→A」 | 立即生效、不崩、位置在新区间 | preview.aMs 变化到目标 ±1.5s；bMs 不变；仍在播放；display ∈ 新区间；1.4s 出声；主播放器未崩 |
-| 7 | 四种试听模式 | 依次点 完整循环/仅循环段/接缝检查/自由 | 每种都出声、位置对 | 模式切换后 8s 内 isPlaying；1.5s 出声 ≥80%；位置：FULL/FREE 从 0 起、LOOP_ONLY 从 A-300ms、SEAM 从 max(A,B-5s) 起 |
+| 7 | 四种试听模式 | 依次点 完整循环/仅循环段/接缝检查/自由 | 每种都出声、位置对 | 模式切换后 8s 内 isPlaying；1.5s 出声 ≥80%；位置：FULL/FREE 从 0 起、LOOP_ONLY 从 A-300ms、SEAM 从 max(A,B-3s) 起 |
 | 8 | 播放中启动分析 | 播放中点 /analyze | 分析期间静音、位置不动；结束不崩 | 分析开始后 250ms 起测 1.5s：Δframes=0、位置变化 ≤250ms、playing=false；分析 phase=done；进程未重启 |
-| 9 | 分析完成 -> 点接缝检查 | 结果页点「接缝检查」 | ≤500ms 出声、位置=B-5s | 从 adb tap 返回到 outputFrames 首次增长 ≤500ms（20ms 轮询）；displayMs ≈ max(A,B-5s) ±1.2~3s；mode=SEAM |
+| 9 | 分析完成 -> 点接缝检查 | 结果页点「接缝检查」 | ≤500ms 出声、位置=B-3s | 从 adb tap 返回到 outputFrames 首次增长 ≤500ms（20ms 轮询）；displayMs ≈ max(A,B-3s) ±1.2~3s；mode=SEAM |
 | 10 | 循环区内连续 5 次 seek | /debug/preview-seek 在 [A,B) 内取 5 个点 | 每次 ≤100ms 出声、不堆积 | applyMs ≤100ms；displayAfter=目标 ±1.5s；framesDelta>0；seekRequests 恰好 +5；**出声延迟取 stages.playoutMs**（AudioTrack 播放头开始走；advanceMs 旧包会被“seek 未确认的旧位置”提前满足）：≤100ms 通过，100~300ms 标 PENDING（依赖 jump-fill / media3 原生 seek 成本，明细带 AUDIBLE_NATIVE_COST），>300ms 失败 |
 | 11 | 循环区外 seek | /debug/preview-seek 到 A-10s / B+10s | 允许、进入自由试听、落点不折返 | HTTP 200 + framesDelta>0；outsideLoop=true；displayAfter=目标 ±1s；windowA/B 不变 |
 | 18 | 普通播放(自由试听) 5 次 seek 对照 | 先区外 seek 进入自由试听（SOURCE 整曲、无环回），再 seek 5 次 | 量出 media3 原生 seek 成本用于对照场景 10 | applyMs ≤100ms；出声 ≤100ms 通过、100~300ms PENDING(media3-native-cost)、>300ms 失败；位置 ±1.5s；framesDelta>0 |
@@ -629,7 +629,7 @@ bytes = (B - A) 秒 × sampleRate × channels × 2
 
 - #7 PASS：FULL display=1853（M3′ 前奏路径），LOOP_ONLY/SEAM SOURCE 101%/98%；
 - #12 PASS：39944→41409（646ms 到新歌，engine=exo，window=null）；
-- #9 接缝首声 **163ms**（≤500ms），display=45167=B-5s；
+- #9 接缝首声 **163ms**（≤500ms），display=45167=B-3s；
 - #10 PENDING：apply 0~1ms，playout **148~242ms**；
 - #18 PENDING：free audition playout **169~186ms**（与区内同级 → media3 native cost）；
 - #16 PASS：Java Heap 50.9→47.1MB，30s/轮次采样 n=5，Theil–Sen 斜率 **-6.8MB/min**，

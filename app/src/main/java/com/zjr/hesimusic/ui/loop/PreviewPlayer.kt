@@ -64,7 +64,7 @@ enum class PreviewMode(val label: String) {
     /** 仅循环段:从 A 起播,在 A↔B 内环回。 */
     LOOP_ONLY("仅循环段"),
 
-    /** 接缝检查:从 B−5s 起播,重点听 B→A 的接缝。 */
+    /** 接缝检查:从 B−3s 起播,重点听 B→A 的接缝。 */
     SEAM("接缝检查"),
 
     /** 自由:不设窗口,整曲直通播放。 */
@@ -100,7 +100,7 @@ class PreviewPlayer @Inject constructor(
         /** 展示位置刷新周期:插值在 UI 侧 60fps 做,状态源 10Hz 足够。 */
         private const val POSITION_TICK_MS = 100L
 
-        /** 接缝检查起播提前量(契约 §2.3:B−5s)。唯一来源见 [PreviewStartPlan.SEAM_LEAD_MS]。 */
+        /** 接缝检查起播提前量(契约 §2.3:B−3s)。唯一来源见 [PreviewStartPlan.SEAM_LEAD_MS]。 */
         const val SEAM_LEAD_MS = PreviewStartPlan.SEAM_LEAD_MS
 
         /**
@@ -1402,7 +1402,7 @@ class PreviewPlayer @Inject constructor(
             // 由 UI 提示用户改试听模式(完整循环/仅循环段会重新捕获 ring)。
             controller.onDegradeRequested = { targetRawUs ->
                 Log.w(TAG, "engine degrade requested targetRawUs=" + targetRawUs)
-                // 补环:引擎发现 ring 没覆盖 [A,B)(典型场景:接缝检查从 B−5s 冷启动)。
+                // 补环:引擎发现 ring 没覆盖 [A,B)(典型场景:接缝检查从 B−3s 冷启动)。
                 // 按引擎建议的目标(当前轮起点 −250ms)seek 回去,让 ring 重新完整捕获;
                 // 每次起播只补一次,避免反复跳播。
                 if (!degradeRetryUsed) {
@@ -1614,7 +1614,7 @@ class PreviewPlayer @Inject constructor(
      * SOURCE 模式起始时间轴 T（ms）。T=0 恒对应 A：
      * - FULL（无前奏，A=0）→ 0（= 媒体 0，与 M3′ 起播一致）；
      * - LOOP_ONLY → 0（预卷落点被钳回 A）；
-     * - SEAM → max(A, B−5s) − A；
+     * - SEAM → max(A, B−3s) − A；
      * - FULL 有前奏（A>0）不会走 SOURCE（[shouldUseSource] 为 false），交给 M3′ 从 0 起播。
      */
     private fun sourceStartMs(mode: PreviewMode): Long {
@@ -1777,7 +1777,7 @@ class PreviewPlayer @Inject constructor(
             // UI 口径(100ms ticker 值,可能有最多 100ms 滞后) —— 页面对账用这个。
             "displayMs" to _positionMs.value,
             // 00022:60fps 播放头(波形上真正画的那条线)与"加载中冻结"标记。
-            // 验收"点接缝检查后指针冻结在 B−5s 不动、出声后才开始走"就看这两项;
+            // 验收"点接缝检查后指针冻结在 B−3s 不动、出声后才开始走"就看这两项;
             // displayMs 是真实位置的 10Hz 采样,它冻结不代表指针冻结(指针是插值出来的)。
             "playheadMs" to LoopPlayheadProbe.lastPlayheadMs,
             "playheadFrozen" to LoopPlayheadProbe.lastFrozen,

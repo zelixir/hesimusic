@@ -11,7 +11,7 @@ import com.zjr.hesimusic.ui.loop.state.LoopPageSourcePolicy
  * ```
  * FULL       0 ──(前奏只播一次)──> B ──> A ──> B ...   第一次回绕 B→A
  * LOOP_ONLY  A−300ms ──> B ──> A ...                  只在 [A,B) 内环回
- * SEAM       max(A, B−5s) ──> B ──> A ...             接缝检查
+ * SEAM       max(A, B−3s) ──> B ──> A ...             接缝检查
  * FREE       0 ─────────────────────────> 时长        直通，不折返
  * ```
  *
@@ -24,8 +24,8 @@ import com.zjr.hesimusic.ui.loop.state.LoopPageSourcePolicy
  */
 object PreviewStartPlan {
 
-    /** 接缝检查起播提前量（契约 §2.3：B−5s）。 */
-    const val SEAM_LEAD_MS = 5_000L
+    /** 接缝检查起播提前量（契约 §2.3：B−3s）。 */
+    const val SEAM_LEAD_MS = 3_000L
 
     /**
      * 循环段起播预卷（M3′）：seek 落点有十几毫秒误差，正好从 A 起播会让 ring 缺一小段；
@@ -44,12 +44,12 @@ object PreviewStartPlan {
 
     /**
      * 展示口径的起播位置（ms）：FULL/FREE 恒为 0（前奏/整曲从 0 起），
-     * LOOP_ONLY 从 A 前 300ms 预卷，SEAM 从 max(A, B−5s) 起。
+     * LOOP_ONLY 从 A 前 300ms 预卷，SEAM 从 max(A, B−3s) 起。
      */
     fun displayStartMs(mode: PreviewMode, aMs: Long, bMs: Long): Long = when (mode) {
         PreviewMode.FULL, PreviewMode.FREE -> 0L
         PreviewMode.LOOP_ONLY -> (aMs - LOOP_PREROLL_MS).coerceAtLeast(0L)
-        // 极短循环段 B−5s < A 时取 A，保证落点仍在循环区内。
+        // 极短循环段 B−3s < A 时取 A，保证落点仍在循环区内。
         PreviewMode.SEAM -> maxOf(aMs, bMs - SEAM_LEAD_MS)
     }
 

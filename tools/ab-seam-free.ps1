@@ -1,4 +1,4 @@
-﻿
+
 $ErrorActionPreference = "Stop"
 $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
 $Base = "http://127.0.0.1:18765"
@@ -62,7 +62,7 @@ $all += Sample "SEAM"
 $aBytes = Capture "ab_seam"
 Write-Output ("A SEAM wav bytes=" + $aBytes)
 
-# ---- Arm B: FREE, same material (B-5000ms) ----
+# ---- Arm B: FREE, same material (B-3000ms) ----
 Post "/debug/preview-play" @{ play = $false } | Out-Null
 Start-Sleep -Seconds 1
 Post "/debug/mode" @{ mode = "FREE" } | Out-Null

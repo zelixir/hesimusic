@@ -273,16 +273,21 @@ class LoopAnalysisManager @Inject constructor(
             Log.d(
                 "LoopPerf",
                 "decode=" + decodeMs + "ms analyze=" + analyzeMs + "ms peaks=" + peaksMs +
-                    "ms dur=" + "%.1f".format(durationS) + "s song=" + song.id,
+                    "ms dur=" + "%.1f".format(durationS) + "s song=" + song.id +
+                    " cacheHit=" + mono.fromCache,
             )
 
             // issue 00018:把本次实测的 decode:analyze 比例记到时长档,下次同档位按它分配预算。
             // 峰值构建属于"分析"总预算,一起计入 analyze。
-            AnalysisTiming.record(
-                durationMs = if (song.duration > 0L) song.duration else durationMs,
-                decodeMs = decodeMs,
-                analyzeMs = peaksMs + analyzeMs,
-            )
+            // issue 00037:命中解码缓存时 decode≈0ms,那是"跳过解码"的重算路径,不能用来
+            // 校准真实解码耗时(否则同档位下次真解码的进度条会被严重低估),这里跳过记录。
+            if (!mono.fromCache) {
+                AnalysisTiming.record(
+                    durationMs = if (song.duration > 0L) song.duration else durationMs,
+                    decodeMs = decodeMs,
+                    analyzeMs = peaksMs + analyzeMs,
+                )
+            }
 
             // 收尾(解析候选/落库)只走最后 5%;台阶由 100ms 心跳逐步补齐到 0.95。
             tracker.onFinalizing()

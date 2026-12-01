@@ -767,9 +767,9 @@ const s7: Scenario = {
         posOk = within(Number(snap.displayMs), a - 2500, a + 8000) && Number(snap.displayMs) <= b + 500;
         expect = "A-0.3s 起播, A=" + a;
       } else {
-        const start = Math.max(a, b - 5000);
+        const start = Math.max(a, b - 3000);
         posOk = within(Number(snap.displayMs), start - 1500, start + 5000) && Number(snap.displayMs) <= b + 500;
-        expect = "max(A,B-5s)=" + start;
+        expect = "max(A,B-3s)=" + start;
       }
       ctx.evidence.step("mode", {
         label: item.label,
@@ -915,7 +915,7 @@ const s9: Scenario = {
     const info = await ctx.api.song(song.id);
     const a = Number(info.loopStartMs);
     const b = Number(info.loopEndMs);
-    const expected = Math.max(a, b - 5000);
+    const expected = Math.max(a, b - 3000);
     const snap = await ctx.previewReady();
     const framesBefore = Number(snap.outputFrames ?? 0);
     const labels = ctx.uiLabels();
@@ -953,7 +953,7 @@ const s9: Scenario = {
       ),
     );
     const posOk = within(Number(after.displayMs), expected - 1200, expected + 3000);
-    checks.push(check("位置=B-5s", posOk, "display=" + after.displayMs + " 期望 " + expected));
+    checks.push(check("位置=B-3s", posOk, "display=" + after.displayMs + " 期望 " + expected));
     const delta = Number(after.outputFrames ?? 0) - framesBefore;
     checks.push(check("接缝检查有输出", delta > 0, "Δ=" + delta + "f"));
 

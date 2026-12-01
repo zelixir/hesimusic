@@ -9,7 +9,7 @@ import org.junit.Test
  *
  * 根因(真机复现):按下点落在 A/B 手柄命中区(24dp)时手势进入"拖手柄"分支,但**没移动**时
  * 既不发 DragAStart 也不发 DragAMove,松手只发 CommitWindow → reducer 把位置退回"模式起点":
- * - SEAM:模式起点 = B−5s → 指针出现在 B 点左侧(用户看到的);
+ * - SEAM:模式起点 = B−3s → 指针出现在 B 点左侧(用户看到的);
  * - LOOP_ONLY:模式起点 = A−300ms → 指针跳到 A。
  *
  * 这里锁住纯判定:没拖过 = 按松手位置 seek(哪怕按在手柄命中区内);拖过 = Commit。

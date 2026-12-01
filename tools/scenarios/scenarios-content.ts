@@ -12,7 +12,7 @@
  *
  * 场景表
  * ------
- *   20 seek-past-b-content       seek 到 B-5s -> 跨过 B -> 接缝前后各一次内容真值（直接覆盖 00027）
+ *   20 seek-past-b-content       seek 到 B-3s -> 跨过 B -> 接缝前后各一次内容真值（直接覆盖 00027）
  *   21 seek-near-b-content       seek 到 B-1s -> 跨 B -> 内容真值（更贴边界）
  *   22 loop-one-lap-content      seek A+1s -> 播完一整圈（跨 B 回 A）-> 起点/临 B/回绕后三次抽查
  *   23 seek-boundary-matrix      A-1s / A / A+1 / B-1 / B / B+1：逐点校验 display + 内容
@@ -495,13 +495,13 @@ function summarizeContent(results: ProbeResult[]): string {
 }
 
 // ---------------------------------------------------------------------------
-// 场景 20：seek 到 B-5s -> 跨过 B -> 内容真值（直接覆盖 00027）
+// 场景 20：seek 到 B-3s -> 跨过 B -> 内容真值（直接覆盖 00027）
 // ---------------------------------------------------------------------------
 
 const s20: Scenario = {
   id: 20,
   key: "seek-past-b-content",
-  name: "seek 到 B-5s -> 跨 B -> 内容真值(00027)",
+  name: "seek 到 B-3s -> 跨 B -> 内容真值(00027)",
   tag: "内容",
   exclusive: true,
   timeoutMs: 240000,
@@ -510,16 +510,16 @@ const s20: Scenario = {
     const song = await selectContentSong(ctx, { minBandMs: 12000 });
     const stack = stackFor(ctx);
     const li = await openLoopOnly(ctx, song);
-    if (li.L < 6000) throw newSkipError("环带只有 " + li.L + "ms，B-5s 会落到 A 之前");
+    if (li.L < 4000) throw newSkipError("环带只有 " + li.L + "ms，B-3s 会落到 A 之前");
     const cal = await calibrate(ctx, stack, li, { label: "环带中段基线" });
     checks.push(...cal.checks);
     const offset = cal.offsetMs;
 
-    const target = Math.max(li.aMs, li.bMs - 5000);
+    const target = Math.max(li.aMs, li.bMs - 3000);
     const seek = await ctx.previewSeek(target);
     checks.push(
       check(
-        "seek 到 B-5s 落点正确",
+        "seek 到 B-3s 落点正确",
         seek.displayAfterMs != null && Math.abs(Number(seek.displayAfterMs) - target) <= 1200,
         "target=" + target + " display=" + seek.displayAfterMs + " playout=" + (seek.playoutMs ?? "n/a") + "ms",
       ),
@@ -527,8 +527,8 @@ const s20: Scenario = {
     const monitor = new DisplayMonitor(ctx, "preview");
     monitor.start();
     await sleep(400);
-    // 接缝前抽查：此时 display 应在 B-5s 附近，内容必须是环带里的这一段。
-    const before = await probeAt(ctx, stack, li, { label: "跨接缝前(B-5s)", offsetMs: offset });
+    // 接缝前抽查：此时 display 应在 B-3s 附近，内容必须是环带里的这一段。
+    const before = await probeAt(ctx, stack, li, { label: "跨接缝前(B-3s)", offsetMs: offset });
     checks.push(before.contentCheck);
 
     const wrap = await monitor.waitForWrap(li.L, 14000);
@@ -539,7 +539,7 @@ const s20: Scenario = {
         wrap.ok
           ? "before=" + Math.round(Number(wrap.beforeMs)) + "ms -> after=" + Math.round(Number(wrap.afterMs)) + "ms (A=" + li.aMs + ")"
           : "14s 内没有观察到 display 折回",
-        wrap.ok ? undefined : "B-5s 起播 5s 后应跨过 B；没折回说明环回没发生（engine/源被换掉）",
+        wrap.ok ? undefined : "B-3s 起播 3s 后应跨过 B；没折回说明环回没发生（engine/源被换掉）",
       ),
     );
     await sleep(900);
@@ -567,7 +567,7 @@ const s20: Scenario = {
     return {
       checks,
       summary:
-        "B-5s 跨接缝: " + summarizeContent([before.result, after.result]) + "; 偏移基线=" + Math.round(offset) + "ms",
+        "B-3s 跨接缝: " + summarizeContent([before.result, after.result]) + "; 偏移基线=" + Math.round(offset) + "ms",
     };
   },
 };
@@ -915,11 +915,11 @@ const s25: Scenario = {
       100,
     );
     if (!installed.ok) throw new Error("进循环失败(engine/window 不匹配)");
-    const target = Math.max(aMs, bMs - 5000);
+    const target = Math.max(aMs, bMs - 3000);
     await ctx.api.post("/player/seek", { positionMs: target });
     await sleep(400);
 
-    // 观测窗口：从 B-5s 到「文件尾 + 4s」（若源被换成整曲，这段足够暴露 ENDED）。
+    // 观测窗口：从 B-3s 到「文件尾 + 4s」（若源被换成整曲，这段足够暴露 ENDED）。
     const toFileEnd = Math.max(1200, durationMs - target);
     const watchMs = Math.min(25000, Math.max(9000, toFileEnd + 4000));
     const t0 = Date.now();
@@ -985,11 +985,11 @@ const s25: Scenario = {
     );
     checks.push(
       check(
-        "从 B-5s 起 观测到回绕",
+        "从 B-3s 起 观测到回绕",
         sawWrap || bMs - target < watchMs - 1500,
         sawWrap
           ? "已观察到 display 折回 A"
-          : "watch=" + Math.round(watchMs / 1000) + "s 未折回（B-5s 起算，离 B 只有 " + round((bMs - target) / 1000, 1) + "s）",
+          : "watch=" + Math.round(watchMs / 1000) + "s 未折回（B-3s 起算，离 B 只有 " + round((bMs - target) / 1000, 1) + "s）",
         !sawWrap ? "没跨过 B 就结束观测：环回没发生" : undefined,
       ),
     );
@@ -1139,12 +1139,12 @@ const s26: Scenario = {
       ),
     );
 
-    // seek 到 B-5s，跨 B
-    await ctx.api.post("/player/seek", { positionMs: bMs - 5000 });
+    // seek 到 B-3s，跨 B
+    await ctx.api.post("/player/seek", { positionMs: bMs - 3000 });
     const monitor = new DisplayMonitor(ctx, "main", 120);
     monitor.start();
     await sleep(500);
-    const before = await probeAt(ctx, stack, li, { label: "跨B前(B-5s)", offsetMs: offset, target: "main" });
+    const before = await probeAt(ctx, stack, li, { label: "跨B前(B-3s)", offsetMs: offset, target: "main" });
     checks.push(before.contentCheck);
 
     let wrapped = false;

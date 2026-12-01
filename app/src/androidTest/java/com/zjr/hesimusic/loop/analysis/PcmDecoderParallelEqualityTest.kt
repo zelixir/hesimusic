@@ -53,6 +53,10 @@ class PcmDecoderParallelEqualityTest {
         )
         decoder = PcmDecoder(ctx)
         decoder.clearParallelCaches()
+        // 本测试比较「单线程解码 vs 并行解码」的真实输出:必须绕过分析解码缓存,
+        // 否则第二次 decodeMono 直接命中缓存,测不到并行结果(issue 00037)。
+        AnalysisDecodeHooks.disableCache = true
+        decoder.clearDecodeCache()
         testAssets = instr.context.assets
         cacheDir = ctx.cacheDir
         println("PCM_TEST SETUP processors=" + Runtime.getRuntime().availableProcessors() +
@@ -65,7 +69,9 @@ class PcmDecoderParallelEqualityTest {
     fun tearDown() {
         ParallelDecodeHooks.disableParallel = false
         ParallelDecodeHooks.segmentCountOverride = null
+        AnalysisDecodeHooks.disableCache = false
         decoder.clearParallelCaches()
+        decoder.clearDecodeCache()
         System.gc()
         System.runFinalization()
         println("PCM_TEST TEARDOWN")

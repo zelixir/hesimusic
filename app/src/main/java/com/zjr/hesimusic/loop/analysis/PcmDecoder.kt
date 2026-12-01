@@ -20,8 +20,22 @@ import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 
-/** 分析用 mono float PCM(契约 §2.4;v8 §14.1 起为唯一解码形态)。 */
-class MonoPcm(val data: FloatArray, val sampleRate: Int, val frames: Long)
+/**
+ * 分析用 mono float PCM(契约 §2.4;v8 §14.1 起为唯一解码形态)。
+ *
+ * [fromCache] = true 表示这份 PCM 来自分析解码缓存([AnalysisDecodeCache]):本次没有真正
+ * 解码,调用方据此跳过解码耗时校准(见 LoopAnalysisManager)并可在日志里区分。
+ */
+class MonoPcm(
+    val data: FloatArray,
+    val sampleRate: Int,
+    val frames: Long,
+    val fromCache: Boolean = false,
+) {
+
+    /** 同一份 PCM 缓冲的"缓存命中"视图(不复制音频数据)。 */
+    fun asCacheHit(): MonoPcm = if (fromCache) this else MonoPcm(data, sampleRate, frames, true)
+}
 
 /**
  * 测试/诊断用并行解码开关(生产不设置)。
@@ -52,6 +66,12 @@ internal object ParallelDecodeHooks {
 @Singleton
 class PcmDecoder @Inject constructor(@ApplicationContext private val context: Context) {
 
+    /**
+     * 整曲分析 mono PCM 缓存(issue 00037):结果页改参数"保存并重算"时复用同一份 PCM,
+     * 不再重新解码。上限 = min(heap/8, 64MB),按字节 LRU 淘汰。
+     */
+    internal val analysisDecodeCache: AnalysisDecodeCache = AnalysisDecodeCache()
+
     /** MediaCodec 输出的原始 16bit 交错 PCM(声道数可为源声道数)。 */
     private class RawPcm(val data: ShortArray, val channels: Int, val sampleRate: Int, val frames: Long)
 
@@ -76,14 +96,48 @@ class PcmDecoder @Inject constructor(@ApplicationContext private val context: Co
     /**
      * 分析用:mono float(16bit 满幅尺度,引擎内部归一化),所有声道平均下混。
      *  onProgress ∈ [0,1](≤20Hz,完成必报 1.0);超过 maxSeconds 抛 [LoopException]。
+     *
+     * issue 00037:结果走 [AnalysisDecodeCache]。键 = (绝对路径 + 文件大小 + 修改时间 +
+     * 目标采样率/声道 + 解码上限);命中**跳过解码**,返回同一份 PCM(进度直接报 1.0),
+     * 后续特征/候选与重新解码路径逐字段一致。文件被替换或缓存被淘汰后自动重新解码。
      */
     suspend fun decodeMono(
         path: String,
         maxSeconds: Int = 900,
         onProgress: ((Float) -> Unit)? = null,
-    ): MonoPcm = withContext(Dispatchers.Default) {
+    ): MonoPcm {
+        // decodeMono 的对外诊断口径:最近一次调用是否走了并行/段数。缓存命中视为"未解码"。
         lastDecodeUsedParallel = false
         lastDecodeSegmentCount = 1
+        val key = if (AnalysisDecodeHooks.disableCache) {
+            null
+        } else {
+            analysisDecodeCache.keyFor(
+                path = path,
+                targetSampleRate = TARGET_SAMPLE_RATE_SOURCE,
+                targetChannels = TARGET_CHANNELS_MONO,
+                maxSeconds = maxSeconds,
+            )
+        }
+        return analysisDecodeCache.load(
+            key = key,
+            onHit = {
+                // 命中 = 解码阶段瞬间完成:仍上报 1.0,调用方(分析进度/取消检查)语义不变。
+                onProgress?.invoke(1f)
+            },
+        ) { decodeMonoUncached(path, maxSeconds, onProgress) }
+    }
+
+    /** 测试/诊断用:清空分析解码缓存。 */
+    internal fun clearDecodeCache() {
+        analysisDecodeCache.clear()
+    }
+
+    private suspend fun decodeMonoUncached(
+        path: String,
+        maxSeconds: Int,
+        onProgress: ((Float) -> Unit)?,
+    ): MonoPcm = withContext(Dispatchers.Default) {
 
         val probe = if (!ParallelDecodeHooks.disableParallel) {
             try {
@@ -971,6 +1025,12 @@ class PcmDecoder @Inject constructor(@ApplicationContext private val context: Co
 
     private companion object {
         const val TAG = "PcmDecoder"
+
+        /** 分析解码的目标采样率:0 = 跟随源采样率(decodeMono 不重采样)。 */
+        const val TARGET_SAMPLE_RATE_SOURCE = 0
+
+        /** 分析解码的目标声道数:1 = 所有声道平均下混成 mono。 */
+        const val TARGET_CHANNELS_MONO = 1
 
         /** create/configure/start/stop/release 串行化锁(厂商 codec service 并发稳定性)。 */
         val codecLifecycleLock: Any = Any()

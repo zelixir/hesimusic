@@ -60,7 +60,7 @@
 | # | 动作 | 驱动方式 | 备注 |
 |---|---|---|---|
 | A1 | 播放 / 暂停 / 继续 | `/player/play-pause`、`/player/play`；结果页播放按钮（contentDescription 暂停/播放）、停止按钮 | 预览页按钮**无文本**，uiTap 只按 text 匹配 → 本批新增按 content-desc 点按 |
-| A2 | seek 区间内 | `/player/seek`（循环生效时映射到 SOURCE 时间轴）、`/debug/preview-seek`、预览「◀ A」「◀ B−5s」 | |
+| A2 | seek 区间内 | `/player/seek`（循环生效时映射到 SOURCE 时间轴）、`/debug/preview-seek`、预览「◀ A」「◀ B−3s」 | |
 | A3 | seek 到 A 之前 | 同上（预览：进入 outsideLoop；主播放：00028 规格要求能播前奏，现状未落地） | |
 | A4 | seek 到 B 之后 | 同上 | |
 | A5 | 改 A | 结果页「当前位置→A」/ 拖手柄 / `/confirm` 显式 samples | |

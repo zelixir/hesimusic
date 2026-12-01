@@ -12,7 +12,7 @@ import org.junit.Test
 /**
  * issue 00022:等待首帧出声期间,进度指针**必须冻结在落点**,不得前移。
  *
- * 真机现象:点「接缝检查」后播放器还在 buffering(真实位置停在 B−5s 一步没走),但播放头是
+ * 真机现象:点「接缝检查」后播放器还在 buffering(真实位置停在 B−3s 一步没走),但播放头是
  * "锚点 + 时间外推"算出来的 —— 于是指针以 1s/s 自己往前走,出声那一刻再被真实位置拽回去,
  * 用户看到的就是"指针乱跳 / 回跳"。
  *
@@ -21,8 +21,8 @@ import org.junit.Test
  */
 class LoopPlayheadLoadingTest {
 
-    /** Shiny Up 的现场数值:A=23.301s B=261.457s,接缝检查落点 = B−5s = 256.457s。 */
-    private val landingMs = 256_457L
+    /** Shiny Up 的现场数值:A=23.301s B=261.457s,接缝检查落点 = B−3s = 258.457s。 */
+    private val landingMs = 258_457L
 
     private fun ready(
         playback: PlaybackState = PlaybackState.Playing,

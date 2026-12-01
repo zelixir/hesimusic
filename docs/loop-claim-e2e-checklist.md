@@ -46,7 +46,7 @@ curl -s http://127.0.0.1:8765/state | ConvertFrom-Json | Select-Object -Expand l
    playback.positionMs ∈ [A,B)
    playback.durationMs = 整曲时长
    ```
-3. seek 到 B-5s，跨过 B；每 500ms 采样一次：
+3. seek 到 B-3s，跨过 B；每 500ms 采样一次：
    - claimActive 必须一直 true；
    - positionMs 必须始终 ∈ [A,B)；
    - `/state.invariants` 不应出现 `loop-claim-without-source`。

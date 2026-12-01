@@ -248,7 +248,7 @@ sealed interface LoopPageEvent {
     data object Delete : LoopPageEvent
     data object Back : LoopPageEvent
 
-    /** 波形点击 / 「◀ A」/「◀ B−5s」等显式 seek（不自动开始播放）。 */
+    /** 波形点击 / 「◀ A」/「◀ B−3s」等显式 seek（不自动开始播放）。 */
     data class Seek(val positionMs: Long) : LoopPageEvent
 }
 
@@ -304,8 +304,8 @@ object LoopPageReducer {
     /** 与 PreviewPlayer.MIN_LOOP_LENGTH_MS 保持一致。 */
     const val MIN_LOOP_LENGTH_MS = 500L
 
-    /** 与 PreviewPlayer.SEAM_LEAD_MS 保持一致：接缝检查从 B−5s 起播。 */
-    const val SEAM_LEAD_MS = 5_000L
+    /** 与 PreviewPlayer.SEAM_LEAD_MS 保持一致：接缝检查从 B−3s 起播。 */
+    const val SEAM_LEAD_MS = 3_000L
 
     /** 与 PreviewPlayer.LOOP_PREROLL_MS 保持一致。 */
     const val LOOP_PREROLL_MS = 300L
@@ -677,7 +677,7 @@ object LoopPageReducer {
         // 拖拽中的模式点击非法:先松手再切模式,避免丢拖拽状态。
         if (state.drag != DragState.Idle) return noEffects(state)
 
-        // 00008(用户口径):重复点击「接缝检查」必须每次都回到 B−5s 重新起播。
+        // 00008(用户口径):重复点击「接缝检查」必须每次都回到 B−3s 重新起播。
         // 同模式也统一产出 SeekTo + Play;由 effect runner 保证同批 SeekTo 后
         // Play 不再二次 raw seek(只 seekToDisplayMs 一次并继续播放,不 release)。
         val startMs = modeStartMs(mode, state.aMs, state.bMs)
@@ -1068,7 +1068,7 @@ object LoopPageReducer {
     private fun modeStartMs(mode: LoopPageMode, aMs: Long, bMs: Long): Long = when (mode) {
         LoopPageMode.FULL -> 0L
         LoopPageMode.LOOP_ONLY -> (aMs - LOOP_PREROLL_MS).coerceAtLeast(0L)
-        // 极短循环段 B−5s < A 时取 A,保证落点仍在循环区内。
+        // 极短循环段 B−3s < A 时取 A,保证落点仍在循环区内。
         LoopPageMode.SEAM -> maxOf(aMs, bMs - SEAM_LEAD_MS)
         LoopPageMode.FREE -> 0L
     }

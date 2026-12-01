@@ -104,7 +104,7 @@
 | 主播放 **M3′**（开关关闭时） | 前奏 `raw<A` 原样播放一次；到 B 由 sink 裁掉输入并原地重放 ring 回 A；`isEnded()` 在 loop engaged 时恒 false | `LoopPosition.kt:20-24`；`LoopAudioSink.kt:813-826,983-987,1129-1165` |
 | 预览 `FULL`（A>0） | 走 M3：从 0 播前奏，到 B 环回 A；**没有尾奏，也永不到曲末** | `PreviewStartPlan.kt:9-22,38-50,56-61`；`PreviewPlayer.kt:508-537,1158-1159` |
 | 预览 `FULL`（A=0） | 走 SOURCE：0→B→A，无前奏（本来也没有），无尾奏 | `PreviewStartPlan.kt:56-61`；`PreviewPlayer.kt:1158-1159,1248-1249` |
-| 预览 `LOOP_ONLY` / `SEAM` | 从 A−300ms / B−5s 起播，只在 `[A,B)` 内环回；无前奏/尾奏 | `PreviewStartPlan.kt:45-50` |
+| 预览 `LOOP_ONLY` / `SEAM` | 从 A−300ms / B−3s 起播，只在 `[A,B)` 内环回；无前奏/尾奏 | `PreviewStartPlan.kt:45-50` |
 | 预览 `FREE` | 无窗口、直通整曲，到曲末 ENDED；不循环 | `PreviewPlayer.kt:1260-1264,518-522` |
 
 ### 判定：**不符合**
@@ -161,7 +161,7 @@
 | 场景 | 实际 | 证据 |
 |---|---|---|
 | 预览页拖动 | 拖动中只改 `aMs/bMs` 视觉，不发副作用；松手 `CommitWindow` 才应用 | `LoopPageState.kt:496-542,544-600` |
-| 预览页应用后位置 | **重置到模式起点**：FULL→0、LOOP_ONLY→A−300ms、SEAM→B−5s、FREE→0；SOURCE 还会 SeekTo+Play | `LoopPageState.kt:555-578,612-630,886-892`；`PreviewPlayer.kt:807-877` |
+| 预览页应用后位置 | **重置到模式起点**：FULL→0、LOOP_ONLY→A−300ms、SEAM→B−3s、FREE→0；SOURCE 还会 SeekTo+Play | `LoopPageState.kt:555-578,612-630,886-892`；`PreviewPlayer.kt:807-877` |
 | 边界非法（交叉/太短） | 拖动时夹住：A ≤ B−500ms，B ≥ A+500ms 且 ≤ 时长；跨不过去，也做不出 <500ms | `LoopPageState.kt:865-871` |
 | 边界非法（协议/落库） | `/confirm` 走 `LoopWindowRules`：A<0、B≤A、<500ms、B>时长+100ms 一律 400 | `LoopWindowRules.kt:66-135`；`LoopDebugServer.kt:713-725` |
 | 主播放页改 A/B | **没有入口**。唯一路径是去结果页改（会先暂停主播放），或调试口/DB 改行 | `LoopScreen.kt:212-218`；`MainActivity.kt:375-389` |
@@ -271,7 +271,7 @@
 | 预览 FULL，A>0 | 0 | 有 | 有 | **无** | `PreviewStartPlan.kt:9-22,38-50`；`PreviewPlayer.kt:508-537` |
 | 预览 FULL，A=0 | 0=A | 无（本来就没有） | 有 | **无** | `PreviewStartPlan.kt:56-61` |
 | 预览 LOOP_ONLY | A−300ms（SOURCE 下被钳到 A） | 无 | 有 | 无 | `PreviewStartPlan.kt:45-50`；`PreviewPlayer.kt:1248-1249` |
-| 预览 SEAM | max(A,B−5s) | 无 | 有 | 无 | 同上 |
+| 预览 SEAM | max(A,B−3s) | 无 | 有 | 无 | 同上 |
 | 预览 FREE | 0 | 整曲 | 无 | 有（直通到 ENDED） | `PreviewPlayer.kt:518-522,1260-1264` |
 
 关键代码事实：
@@ -476,7 +476,7 @@
 - **改动量**：S。
 
 ## D12 试听页 A/B 松手后播放头被重置到模式起点
-- **现象**：拖完 A/B 松手，音乐跳回 FULL 的 0 / LOOP_ONLY 的 A−300ms / SEAM 的 B−5s。
+- **现象**：拖完 A/B 松手，音乐跳回 FULL 的 0 / LOOP_ONLY 的 A−300ms / SEAM 的 B−3s。
 - **用户预期**：只改循环边界，位置保持/就近；至少不要无声跳走。
 - **实际**：`CommitWindow` 固定产出 `SeekTo(modeStartMs)` + `Play`（`LoopPageState.kt:555-578,580-599`）；`PreviewPlayer.updateWindow` 也回到 `sourceStartMs(mode)`（`PreviewPlayer.kt:832-877`）。
 - **建议**：新窗口仍包含当前相位时保持位置；否则落到 A 并提示；只有显式点模式才回模式起点。

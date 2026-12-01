@@ -324,8 +324,8 @@ class LoopPageSeekAuditionTest {
         assertEquals(
             "模式起点落点 + Play",
             listOf(
-                LoopPageEffect.SeekTo(55_000L),
-                LoopPageEffect.Play(LoopPageMode.SEAM, 55_000L),
+                LoopPageEffect.SeekTo(57_000L),
+                LoopPageEffect.Play(LoopPageMode.SEAM, 57_000L),
             ),
             effects,
         )
